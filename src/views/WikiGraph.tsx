@@ -161,26 +161,27 @@ const WikiGraph = memo(function WikiGraph({
   return (
     <svg ref={svgRef} width="100%" height="100%" role="img"
       aria-label={layoutMode === 'embedding' ? '실제 임베딩 공간 그래프' : '위키 전체 과목 군집 그래프'}
-      style={{ display: 'block', touchAction: 'none', userSelect: 'none', overscrollBehavior: 'contain' }}
+      style={{ display: 'block', touchAction: 'none', userSelect: 'none', overscrollBehavior: 'contain', transform: 'translateZ(0)' }}
       onClick={e => {
         if (e.defaultPrevented) return;
         if (e.target === svgRef.current) { setHover(null); onStatus(null); onClearFocus?.(); }
       }}>
       <g ref={gRef}>
         {clusters.length > 0 && (
-          <g>
+          <g style={{ pointerEvents: 'none' }}>
             {clusters.map(c => {
               const on = subject ? c.id === subject : !active || !!activeSubjects?.includes(c.id);
+              const hullOp = on ? 0.55 : 0.14;
               return (
-                <g key={c.id} style={{ opacity: on ? 1 : 0.25 }}>
+                <g key={c.id}>
                   {c.hull ? (
                     <path d={`M${c.hull.join('L')}Z`}
-                      style={{ fill: 'var(--color-background-muted)', stroke: 'var(--color-background-muted)', strokeWidth: 44, strokeLinejoin: 'round', opacity: 0.55 }} />
+                      style={{ fill: 'var(--color-background-muted)', stroke: 'var(--color-background-muted)', strokeWidth: 44, strokeLinejoin: 'round', fillOpacity: hullOp, strokeOpacity: hullOp }} />
                   ) : c.pts.map((p, j) => (
-                    <circle key={j} cx={p[0]} cy={p[1]} r={24} style={{ fill: 'var(--color-background-muted)', opacity: 0.55 }} />
+                    <circle key={j} cx={p[0]} cy={p[1]} r={24} style={{ fill: 'var(--color-background-muted)', fillOpacity: hullOp }} />
                   ))}
                   <text x={c.cx} y={c.top - 30} textAnchor="middle" fontSize={15} fontWeight={700}
-                    style={{ fill: COLOR.textMuted, paintOrder: 'stroke', stroke: COLOR.surface, strokeWidth: 4, pointerEvents: 'none' }}>
+                    style={{ fill: COLOR.textMuted, fillOpacity: on ? 1 : 0.25, paintOrder: 'stroke', stroke: COLOR.surface, strokeOpacity: on ? 1 : 0.25, strokeWidth: 4 }}>
                     {c.label}
                   </text>
                 </g>
@@ -191,7 +192,8 @@ const WikiGraph = memo(function WikiGraph({
         <g style={{ pointerEvents: 'none' }}>
           {edges.map((e, i) => (
             <line key={i} x1={e.source.x} y1={e.source.y} x2={e.target.x} y2={e.target.y}
-              style={{ stroke: COLOR.edge, opacity: active ? (edgeOn(e) ? 0 : 0.12) : (layoutMode === 'embedding' ? 0.35 : 0.55) }} />
+              stroke={COLOR.edge}
+              strokeOpacity={active ? (edgeOn(e) ? 0 : 0.12) : (layoutMode === 'embedding' ? 0.35 : 0.55)} />
           ))}
         </g>
         <g style={{ pointerEvents: 'none' }}>
@@ -205,12 +207,13 @@ const WikiGraph = memo(function WikiGraph({
             const isPdf = d.source === 'pdf';
             const color = isPdf ? COLOR.pdf : YEAR_COLOR[d.year];
             const on = lit(d);
+            const alpha = on ? 1 : 0.22;
             const isActive = d.id === active;
             const r = (isPdf ? radius(d) + 2 : radius(d)) * (isActive ? 1.45 : 1);
             const showLabel = isPdf || top.has(d.id) || (!!active && isOn(d.id));
             return (
               <g key={d.id} transform={`translate(${d.x},${d.y})`}
-                style={{ opacity: on ? 1 : 0.22, cursor: 'pointer' }}
+                style={{ cursor: 'pointer' }}
                 onMouseEnter={() => {
                   if (zoom.isZooming.current) return;
                   setHover(d.id);
@@ -221,6 +224,8 @@ const WikiGraph = memo(function WikiGraph({
                 onMouseLeave={() => { setHover(null); onStatus(null); }}
                 onClick={e => { e.stopPropagation(); setHover(null); onOpen(d.id); }}>
                 <circle r={r}
+                  fillOpacity={alpha}
+                  strokeOpacity={alpha}
                   style={{
                     fill: d.kind === 'courses' && !isPdf ? COLOR.surface : color,
                     stroke: isPdf ? COLOR.text : (d.kind === 'courses' ? color : COLOR.surface),
@@ -228,6 +233,8 @@ const WikiGraph = memo(function WikiGraph({
                   }} />
                 {showLabel && (
                   <text x={radius(d) + 3} y={4} fontSize={11}
+                    fillOpacity={alpha}
+                    strokeOpacity={alpha}
                     style={{ fill: COLOR.text, paintOrder: 'stroke', stroke: COLOR.surface, strokeWidth: 3, pointerEvents: 'none' }}>
                     {d.title.length > 18 ? d.title.slice(0, 17) + '…' : d.title}
                   </text>

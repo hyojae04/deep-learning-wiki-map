@@ -186,8 +186,10 @@ const StatusBar = memo(forwardRef<StatusHandle, {
     const [status, setStatus] = useState<string | null>(null);
     useImperativeHandle(ref, () => ({ set: setStatus }), []);
     return (
-      <HStack paddingInline={3} paddingBlock={1} vAlign="center" hAlign="between" gap={2}>
-        <Text type="supporting" color={status ? 'primary' : 'secondary'} maxLines={1}>{status ?? hint}</Text>
+      <HStack paddingInline={3} paddingBlock={1} vAlign="center" hAlign="between" gap={2} style={{ minHeight: 36, flexShrink: 0 }}>
+        <StackItem size="fill" style={{ minWidth: 0, overflow: 'hidden' }}>
+          <Text type="supporting" color={status ? 'primary' : 'secondary'} maxLines={1}>{status ?? hint}</Text>
+        </StackItem>
         <HStack gap={1} vAlign="center">
           {showLayoutToggle && (
             <>

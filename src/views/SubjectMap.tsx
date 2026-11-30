@@ -177,32 +177,35 @@ const SubjectMap = memo(function SubjectMap({wiki, onOpen, onDetail, onStatus, s
 
   return (
     <svg ref={svgRef} width="100%" height="100%" role="img" aria-label="과목 간 연결 지도"
-      style={{display: 'block', touchAction: 'none', userSelect: 'none', overscrollBehavior: 'contain'}}
-      onClick={e => { if (e.target === svgRef.current) setPicked(null); }}>
+      style={{display: 'block', touchAction: 'none', userSelect: 'none', overscrollBehavior: 'contain', transform: 'translateZ(0)'}}
+      onClick={e => { if (!e.defaultPrevented && e.target === svgRef.current) setPicked(null); }}>
       <g ref={gRef}>
         {links.map(l => {
           const bridge = bridgeByPair.has(l.key), on = linkOn(l);
           return (
             <path key={l.key} d={arc(l)} fill="none"
               stroke={bridge ? COLOR.c3 : COLOR.edgeStrong} strokeWidth={width(l.weight)} strokeLinecap="round"
-              style={{cursor: 'pointer', opacity: anyFocus ? (on ? 0.95 : 0.06) : bridge ? 0.7 : 0.35}}
+              strokeOpacity={anyFocus ? (on ? 0.95 : 0.08) : bridge ? 0.7 : 0.35}
+              style={{cursor: 'pointer'}}
               onMouseEnter={() => { if (zoom.isZooming.current) return; setHover({link: l}); onStatus(`${wiki.subjectLabel(l.source)} ↔ ${wiki.subjectLabel(l.target)} · 공유 개념 ${l.concepts.length} · 교차 링크 ${l.crossLinks}${bridge ? ' · 용어사전 원리 연결 있음' : ''}`); }}
-              onMouseLeave={() => { if (zoom.isZooming.current) return; setHover(null); onStatus(null); }}
-              onClick={() => pick(l)} />
+              onMouseLeave={() => { setHover(null); onStatus(null); }}
+              onClick={e => { e.stopPropagation(); pick(l); }} />
           );
         })}
         {subs.map(s => {
           const c = Math.cos(s.ang), sn = Math.sin(s.ang);
           const isHovered = hover?.subj === s.id;
+          const alpha = subjOn(s) ? 1 : 0.22;
           return (
             <g key={s.id} transform={`translate(${s.x},${s.y})`}
-              style={{cursor: 'pointer', opacity: subjOn(s) ? 1 : 0.2}}
+              style={{cursor: 'pointer'}}
               onMouseEnter={() => { if (zoom.isZooming.current) return; setHover({subj: s.id}); onStatus(`${s.label} (${s.semester}) · 위키 페이지 ${s.pages}개`); }}
-              onMouseLeave={() => { if (zoom.isZooming.current) return; setHover(null); onStatus(null); }}
-              onClick={() => showSubject(s)}>
-              <circle r={s.r * (isHovered ? 1.25 : 1)} style={{fill: subjectColor(s), stroke: COLOR.surface, strokeWidth: 2}} />
+              onMouseLeave={() => { setHover(null); onStatus(null); }}
+              onClick={e => { e.stopPropagation(); showSubject(s); }}>
+              <circle r={s.r * (isHovered ? 1.25 : 1)} fillOpacity={alpha} strokeOpacity={alpha} style={{fill: subjectColor(s), stroke: COLOR.surface, strokeWidth: 2}} />
               <text fontSize={12} x={c * (s.r + 8)} y={sn * (s.r + 10) + 4}
                 textAnchor={c > 0.2 ? 'start' : c < -0.2 ? 'end' : 'middle'}
+                fillOpacity={alpha} strokeOpacity={alpha}
                 style={{fill: COLOR.text, paintOrder: 'stroke', stroke: COLOR.surface, strokeWidth: 3, pointerEvents: 'none'}}>
                 {s.label} ({s.semester})
               </text>

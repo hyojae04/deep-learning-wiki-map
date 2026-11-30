@@ -1,4 +1,5 @@
 import {memo, useEffect, useMemo, useRef, useState} from 'react';
+import * as d3 from 'd3';
 import {COLOR, plain, type Homonym, type Sense, type Wiki} from '../lib/data';
 import {termRelations, type Relation} from '../lib/relations';
 import {useSizeRef, useZoom} from '../lib/useZoom';
@@ -26,29 +27,48 @@ const SENSE_R = 7;
 const layoutCache = new WeakMap<Wiki, HomonymPolygon[]>();
 
 /**
- * 동음이의어 n각형 완전 그래프 배치:
- * - 뜻의 개수 n에 따라 정n각형 꼭짓점에 분야별 뜻을 배치한다 (중앙 파란 점 없음).
- * - 모든 꼭짓점 쌍 (i, j)을 빠짐없이 선으로 연결해 같은 원리(빨간 실선) vs 이름만 같음(초록 점선)을 표시한다.
+ * 동음이의어 n각형 완전 그래프의 유기적 무작위 배치:
+ * - 각 n각형 중심을 무작위 분산 + 충돌 해제(forceCollide)로 자연스럽게 배치한다(격자 대신 겹침 없는 산점 배치).
+ * - 뜻의 개수 n에 따라 정n각형 꼭짓점을 만들고, 모든 꼭짓점 쌍을 빨간 실선(같은 원리) / 초록 점선(이름만 같음)으로 연결한다.
  */
 function computeHomonymPolygons(wiki: Wiki): HomonymPolygon[] {
   const cached = layoutCache.get(wiki);
   if (cached) return cached;
 
   const list = wiki.homonyms;
-  const cols = Math.max(1, Math.ceil(Math.sqrt(list.length * 1.45)));
-  const cellW = 290;
-  const cellH = 260;
-
-  const polys: HomonymPolygon[] = list.map((t, ti) => {
-    const col = ti % cols;
-    const row = Math.floor(ti / cols);
-    const cx = col * cellW;
-    const cy = row * cellH;
+  const rng = d3.randomLcg(20261201);
+  type CenterNode = d3.SimulationNodeDatum & {idx: number; polyR: number; boxR: number};
+  const centers: CenterNode[] = list.map((t, idx) => {
     const n = t.senses.length;
     const polyR = n <= 2 ? 62 : 66 + Math.min(n - 3, 4) * 7;
+    const angle = rng() * Math.PI * 2;
+    const dist = 120 + rng() * 480;
+    return {
+      idx,
+      polyR,
+      boxR: polyR + 78,
+      x: Math.cos(angle) * dist * 1.25,
+      y: Math.sin(angle) * dist * 0.9,
+    };
+  });
+
+  d3.forceSimulation(centers)
+    .force('x', d3.forceX(0).strength(0.04))
+    .force('y', d3.forceY(0).strength(0.05))
+    .force('collide', d3.forceCollide<CenterNode>(d => d.boxR).iterations(4))
+    .stop().tick(140);
+
+  const polys: HomonymPolygon[] = list.map((t, ti) => {
+    const c = centers[ti];
+    const cx = c.x ?? 0;
+    const cy = c.y ?? 0;
+    const n = t.senses.length;
+    const polyR = c.polyR;
+    // n각형마다 약간씩 다른 시작 각도로 자연스럽게 회전
+    const baseAngle = n === 2 ? (rng() - 0.5) * 0.45 : -Math.PI / 2 + (rng() - 0.5) * 0.35;
 
     const vertices: SenseVertex[] = t.senses.map((s, si) => {
-      const ang = n === 2 ? (si === 0 ? Math.PI : 0) : -Math.PI / 2 + (si / n) * 2 * Math.PI;
+      const ang = n === 2 ? baseAngle + (si === 0 ? Math.PI : 0) : baseAngle + (si / n) * 2 * Math.PI;
       return {
         id: `S:${ti}:${si}`,
         idx: si,
@@ -126,15 +146,13 @@ const HomonymGraph = memo(function HomonymGraph({wiki, onOpen, onDetail, onStatu
   const fittedForRef = useRef<HomonymPolygon[] | null>(null);
   const sizeRef = useSizeRef(svgRef, (w, h) => {
     if (fittedForRef.current !== polys) {
-      fittedForRef.current = polys;
-      zoom.fit(fitPts, w, h, 36);
+      if (zoom.fit(fitPts, w, h, 36)) fittedForRef.current = polys;
     }
   });
   useEffect(() => {
     const {w, h} = sizeRef.current;
-    if (w && fittedForRef.current !== polys) {
-      fittedForRef.current = polys;
-      zoom.fit(fitPts, w, h, 36);
+    if (w && h && fittedForRef.current !== polys) {
+      if (zoom.fit(fitPts, w, h, 36)) fittedForRef.current = polys;
     }
   }, [polys, fitPts, zoom, sizeRef]);
 
@@ -148,7 +166,7 @@ const HomonymGraph = memo(function HomonymGraph({wiki, onOpen, onDetail, onStatu
     onSearchDone(!!pHit);
     if (!pHit) return;
     setPickedPoly(pHit.id);
-    if (w) zoom.to(pHit.cx, pHit.cy, 2.0, w, h, 500);
+    if (w && h) zoom.to(pHit.cx, pHit.cy, 2.0, w, h, 450);
     onDetail(<TermDetail wiki={wiki} term={pHit.term} onOpen={onOpen} />);
   }, [search]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -156,26 +174,27 @@ const HomonymGraph = memo(function HomonymGraph({wiki, onOpen, onDetail, onStatu
 
   return (
     <svg ref={svgRef} width="100%" height="100%" role="img" aria-label="동음이의어 n각형 관계 지도"
-      style={{display: 'block', touchAction: 'none', userSelect: 'none', overscrollBehavior: 'contain'}}
-      onClick={e => { if (e.target === svgRef.current) setPickedPoly(null); }}>
+      style={{display: 'block', touchAction: 'none', userSelect: 'none', overscrollBehavior: 'contain', transform: 'translateZ(0)'}}
+      onClick={e => { if (!e.defaultPrevented && e.target === svgRef.current) setPickedPoly(null); }}>
       <g ref={gRef}>
         {polys.map(p => {
           const isLit = !activePoly || activePoly === p.id;
+          const polyAlpha = isLit ? 1 : 0.18;
           const n = p.vertices.length;
           const polyPoints = n >= 3 ? p.vertices.map(v => `${v.x},${v.y}`).join(' ') : null;
           return (
-            <g key={p.id} style={{opacity: isLit ? 1 : 0.16}}>
-              {/* n≥3일 때 n각형 면 표시 */}
+            <g key={p.id}>
               {polyPoints && (
                 <polygon points={polyPoints}
-                  style={{fill: COLOR.c1, fillOpacity: 0.04, pointerEvents: 'none'}} />
+                  style={{fill: COLOR.c1, fillOpacity: isLit ? 0.05 : 0.01, pointerEvents: 'none'}} />
               )}
 
               {/* 모든 꼭짓점 쌍 (i, j) 연결선: 빨간 실선 = 같은 원리, 초록 점선 = 이름만 같음 */}
               {p.rels.map((r, ri) => {
-                const relLit = !hoverVertex || hoverVertex === r.aV.id || hoverVertex === r.bV.id;
+                const relLit = isLit && (!hoverVertex || hoverVertex === r.aV.id || hoverVertex === r.bV.id);
+                const lineAlpha = relLit ? 0.95 : 0.15;
                 return (
-                  <g key={ri} style={{cursor: 'help', opacity: relLit ? 0.95 : 0.16}}
+                  <g key={ri} style={{cursor: 'help'}}
                     onMouseEnter={() => {
                       if (zoom.isZooming.current) return;
                       setHoverPoly(p.id);
@@ -183,13 +202,10 @@ const HomonymGraph = memo(function HomonymGraph({wiki, onOpen, onDetail, onStatu
                         ? `[${p.label}] 같은 원리: ${r.aV.label} ↔ ${r.bV.label} · ${plain(r.why ?? '')}`
                         : `[${p.label}] 이름만 같음: ${r.aV.label} ↔ ${r.bV.label}`);
                     }}
-                    onMouseLeave={() => {
-                      if (zoom.isZooming.current) return;
-                      setHoverPoly(null);
-                      onStatus(null);
-                    }}>
+                    onMouseLeave={() => { setHoverPoly(null); onStatus(null); }}>
                     <line x1={r.aV.x} y1={r.aV.y} x2={r.bV.x} y2={r.bV.y}
                       stroke={REL_COLOR[r.kind]}
+                      strokeOpacity={lineAlpha}
                       strokeWidth={r.kind === 'same' ? 2.6 : 2.0}
                       strokeLinecap="round"
                       strokeDasharray={r.kind === 'name' ? '5 4' : undefined} />
@@ -198,20 +214,19 @@ const HomonymGraph = memo(function HomonymGraph({wiki, onOpen, onDetail, onStatu
                 );
               })}
 
-              {/* 용어 이름 라벨 (파란 점 없이 중앙/상단 텍스트만 표시, 클릭 시 상세 열기) */}
+              {/* 용어 이름 라벨 */}
               <text x={p.cx} y={n === 2 ? p.cy - 18 : p.cy + 4} textAnchor="middle" fontSize={13} fontWeight={700}
+                fillOpacity={polyAlpha}
+                strokeOpacity={polyAlpha}
                 style={{fill: COLOR.text, paintOrder: 'stroke', stroke: COLOR.surface, strokeWidth: 5, cursor: 'pointer'}}
                 onMouseEnter={() => {
                   if (zoom.isZooming.current) return;
                   setHoverPoly(p.id);
                   onStatus(`${p.term.term} · 뜻 ${n}가지 (${n >= 3 ? `${n}각형` : '쌍'}) · 누르면 자세히`);
                 }}
-                onMouseLeave={() => {
-                  if (zoom.isZooming.current) return;
-                  setHoverPoly(null);
-                  onStatus(null);
-                }}
-                onClick={() => {
+                onMouseLeave={() => { setHoverPoly(null); onStatus(null); }}
+                onClick={e => {
+                  e.stopPropagation();
                   setPickedPoly(p.id);
                   onDetail(<TermDetail wiki={wiki} term={p.term} onOpen={onOpen} />);
                 }}>
@@ -234,19 +249,19 @@ const HomonymGraph = memo(function HomonymGraph({wiki, onOpen, onDetail, onStatu
                       setHoverVertex(v.id);
                       onStatus(`[${p.label}] ${v.label}: ${plain(v.sense.meaning)}`);
                     }}
-                    onMouseLeave={() => {
-                      if (zoom.isZooming.current) return;
-                      setHoverPoly(null);
-                      setHoverVertex(null);
-                      onStatus(null);
-                    }}
-                    onClick={() => {
+                    onMouseLeave={() => { setHoverPoly(null); setHoverVertex(null); onStatus(null); }}
+                    onClick={e => {
+                      e.stopPropagation();
                       setPickedPoly(p.id);
                       onDetail(<TermDetail wiki={wiki} term={p.term} onOpen={onOpen} />);
                     }}>
                     <circle r={SENSE_R * (vActive ? 1.35 : 1)}
+                      fillOpacity={polyAlpha}
+                      strokeOpacity={polyAlpha}
                       style={{fill: HOMONYM_COLOR.sense, stroke: COLOR.surface, strokeWidth: 1.8}} />
                     <text x={lx} y={ly} textAnchor={anchor} fontSize={10.5} fontWeight={vActive ? 700 : 500}
+                      fillOpacity={polyAlpha}
+                      strokeOpacity={polyAlpha}
                       style={{fill: COLOR.text, paintOrder: 'stroke', stroke: COLOR.surface, strokeWidth: 3, pointerEvents: 'none'}}>
                       {v.label.length > 14 ? v.label.slice(0, 13) + '…' : v.label}
                     </text>
