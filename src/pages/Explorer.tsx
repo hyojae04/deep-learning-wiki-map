@@ -1,6 +1,6 @@
 // Astryx "Blank" 템플릿(Layout + LayoutContent)에서 시작했다.
 import {useEffect, useMemo, useState, type ComponentType, type ReactNode, type SVGProps} from 'react';
-import {Cloud, Network, Orbit, Split} from 'lucide-react';
+import {Circle, Cloud, Network, Orbit, Split} from 'lucide-react';
 import {AnimatePresence, motion} from 'motion/react';
 import {Layout, LayoutContent, LayoutPanel} from '@astryxdesign/core/Layout';
 import {SideNav, SideNavHeading, SideNavItem, SideNavSection} from '@astryxdesign/core/SideNav';
@@ -8,6 +8,7 @@ import {IconButton} from '@astryxdesign/core/IconButton';
 import {Icon} from '@astryxdesign/core/Icon';
 import {HStack} from '@astryxdesign/core/HStack';
 import {VStack} from '@astryxdesign/core/VStack';
+import {StackItem} from '@astryxdesign/core/Stack';
 import {Heading} from '@astryxdesign/core/Heading';
 import {Text} from '@astryxdesign/core/Text';
 import {Link} from '@astryxdesign/core/Link';
@@ -45,9 +46,8 @@ function Legend({items}: {items: {color: string; label: string; ring?: boolean}[
     <HStack gap={4} wrap="wrap" paddingInline={3} paddingBlock={1.5} vAlign="center">
       {items.map(it => (
         <HStack key={it.label} gap={1} vAlign="center">
-          <svg width="12" height="12" aria-hidden>
-            <circle cx="6" cy="6" r="5" style={it.ring ? {fill: 'none', stroke: it.color, strokeWidth: 2} : {fill: it.color}} />
-          </svg>
+          {/* 그래프와 같은 데이터 색을 쓰려고 색만 지정한다 (Astryx Icon의 색 목록에는 데이터 색이 없음) */}
+          <Icon icon={Circle} size="sm" fill={it.ring ? 'none' : 'currentColor'} style={{color: it.color}} />
           <Text type="supporting" color="secondary">{it.label}</Text>
         </HStack>
       ))}
@@ -201,13 +201,13 @@ export default function Explorer() {
             </HStack>
             {/* 화면을 바꿀 때 이전 그래프가 사라지고 새 그래프가 나타난다 */}
             <AnimatePresence mode="wait">
-              <motion.section key={view} style={{flex: 1, minHeight: 0}}
+              <StackItem as={motion.section} key={view} size="fill"
                 initial={{opacity: 0}} animate={{opacity: 1}} exit={{opacity: 0}} transition={{duration: 0.2}}>
                 {props && view === 'wiki' && <WikiGraph {...props} />}
                 {props && view === 'homonym' && <HomonymGraph {...props} />}
                 {props && view === 'subject' && <SubjectMap {...props} />}
                 {props && view === 'cloud' && <WordCloud {...props} />}
-              </motion.section>
+              </StackItem>
             </AnimatePresence>
             <Legend items={legend} />
             {wiki && <AskBar wiki={wiki} onOpen={openPage} onDetail={n => showDetail(n)} />}
@@ -222,10 +222,10 @@ export default function Explorer() {
           </HStack>
           {wiki && (
             <AnimatePresence mode="wait">
-              <motion.section key={detail?.key ?? 'intro-' + view}
+              <StackItem as={motion.section} key={detail?.key ?? 'intro-' + view}
                 initial={{opacity: 0, x: 16}} animate={{opacity: 1, x: 0}} exit={{opacity: 0, x: -16}} transition={{duration: 0.2}}>
                 {detail?.node ?? <Intro view={view} wiki={wiki} onOpen={openPage} onDetail={n => showDetail(n)} />}
-              </motion.section>
+              </StackItem>
             </AnimatePresence>
           )}
         </LayoutPanel>
