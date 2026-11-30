@@ -1,36 +1,36 @@
-import {forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ComponentType, type ReactNode, type SVGProps} from 'react';
-import {Circle, Cloud, FilePlus2, Network, Orbit, Split} from 'lucide-react';
-import {Layout, LayoutContent, LayoutPanel} from '@astryxdesign/core/Layout';
-import {SideNav, SideNavHeading, SideNavItem, SideNavSection} from '@astryxdesign/core/SideNav';
-import {Button} from '@astryxdesign/core/Button';
-import {IconButton} from '@astryxdesign/core/IconButton';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack} from '@astryxdesign/core/HStack';
-import {VStack} from '@astryxdesign/core/VStack';
-import {StackItem} from '@astryxdesign/core/Stack';
-import {Heading} from '@astryxdesign/core/Heading';
-import {Text} from '@astryxdesign/core/Text';
-import {Link} from '@astryxdesign/core/Link';
-import {Table} from '@astryxdesign/core/Table';
-import {TextInput} from '@astryxdesign/core/TextInput';
-import {Selector} from '@astryxdesign/core/Selector';
-import {COLOR, YEAR_COLOR, loadWiki, type Wiki} from '../lib/data';
-import WikiGraph, {type WikiLayoutMode} from '../views/WikiGraph';
-import HomonymGraph, {HOMONYM_COLOR, REL_COLOR} from '../views/HomonymGraph';
-import SubjectMap, {PairDetail, PairTable, useSubjectLinks} from '../views/SubjectMap';
-import WordCloud, {CLOUD_STEPS} from '../views/WordCloud';
-import {PageDetail, PageLink, TermDetail} from '../views/panels';
-import type {SearchRequest} from '../views/types';
+import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ComponentType, type ReactNode, type SVGProps } from 'react';
+import { Circle, Cloud, FilePlus2, Network, Orbit, Split } from 'lucide-react';
+import { Layout, LayoutContent, LayoutPanel } from '@astryxdesign/core/Layout';
+import { SideNav, SideNavHeading, SideNavItem, SideNavSection } from '@astryxdesign/core/SideNav';
+import { Button } from '@astryxdesign/core/Button';
+import { IconButton } from '@astryxdesign/core/IconButton';
+import { Icon } from '@astryxdesign/core/Icon';
+import { HStack } from '@astryxdesign/core/HStack';
+import { VStack } from '@astryxdesign/core/VStack';
+import { StackItem } from '@astryxdesign/core/Stack';
+import { Heading } from '@astryxdesign/core/Heading';
+import { Text } from '@astryxdesign/core/Text';
+import { Link } from '@astryxdesign/core/Link';
+import { Table } from '@astryxdesign/core/Table';
+import { TextInput } from '@astryxdesign/core/TextInput';
+import { Selector } from '@astryxdesign/core/Selector';
+import { COLOR, YEAR_COLOR, loadWiki, type Wiki } from '../lib/data';
+import WikiGraph, { type WikiLayoutMode } from '../views/WikiGraph';
+import HomonymGraph, { HOMONYM_COLOR, REL_COLOR } from '../views/HomonymGraph';
+import SubjectMap, { PairDetail, PairTable, useSubjectLinks } from '../views/SubjectMap';
+import WordCloud, { CLOUD_STEPS, type CloudViewMode } from '../views/WordCloud';
+import { PageDetail, PageLink, TermDetail } from '../views/panels';
+import type { SearchRequest } from '../views/types';
 import AskBar from '../views/AskBar';
 import PdfIngestPanel from '../views/PdfIngest';
 
 type View = 'wiki' | 'homonym' | 'subject' | 'cloud';
 
-const VIEWS: {value: View; label: string; icon: ComponentType<SVGProps<SVGSVGElement>>}[] = [
-  {value: 'wiki', label: '위키 전체', icon: Network},
-  {value: 'homonym', label: '동음이의어', icon: Split},
-  {value: 'subject', label: '과목 연결', icon: Orbit},
-  {value: 'cloud', label: '용어 클라우드', icon: Cloud},
+const VIEWS: { value: View; label: string; icon: ComponentType<SVGProps<SVGSVGElement>> }[] = [
+  { value: 'wiki', label: '위키 전체', icon: Network },
+  { value: 'homonym', label: '동음이의어', icon: Split },
+  { value: 'subject', label: '과목 연결', icon: Orbit },
+  { value: 'cloud', label: '용어 클라우드', icon: Cloud },
 ];
 
 const HINT: Record<View, string> = {
@@ -40,25 +40,26 @@ const HINT: Record<View, string> = {
   cloud: '단어에 올리면 한 줄 정의 · 누르면 설명',
 };
 
-const LEGEND_BY_VIEW: Record<View, {color: string; label: string; ring?: boolean}[]> = {
-  wiki: [{color: YEAR_COLOR['1'], label: '1학년 과목'}, {color: YEAR_COLOR['2'], label: '2학년 과목'},
-    {color: YEAR_COLOR.both, label: '1·2학년 모두'}, {color: COLOR.textMuted, label: '속이 빈 원 = 강의 노트', ring: true},
-    {color: COLOR.textMuted, label: '찬 원 = 개념'}],
-  homonym: [{color: HOMONYM_COLOR.term, label: '용어'}, {color: HOMONYM_COLOR.sense, label: '분야별 뜻'},
-    {color: REL_COLOR.same, label: '빨간 실선 = 같은 원리'}, {color: REL_COLOR.name, label: '초록 점선 = 이름만 같음'}],
-  subject: [{color: COLOR.c1, label: '1학년 과목'}, {color: COLOR.c2, label: '2학년 과목'},
-    {color: COLOR.c3, label: '용어사전에 정리된 원리 연결'}, {color: COLOR.edgeStrong, label: '회색 선 굵기 = 공유 개념 + 교차 링크 수'}],
-  cloud: [{color: CLOUD_STEPS[0], label: '연결 적음'}, {color: CLOUD_STEPS[2], label: '보통'}, {color: CLOUD_STEPS[3], label: '연결 많음 (글자도 큼)'}],
+const LEGEND_BY_VIEW: Record<View, { color: string; label: string; ring?: boolean }[]> = {
+  wiki: [{ color: YEAR_COLOR['1'], label: '1학년 과목' }, { color: YEAR_COLOR['2'], label: '2학년 과목' },
+  { color: YEAR_COLOR.both, label: '1·2학년 모두' }, { color: COLOR.pdf, label: '추가된 PDF 요약' },
+  { color: COLOR.textMuted, label: '속이 빈 원 = 강의 노트', ring: true },
+  { color: COLOR.textMuted, label: '찬 원 = 개념' }],
+  homonym: [{ color: HOMONYM_COLOR.sense, label: '분야별 뜻' },
+  { color: REL_COLOR.same, label: '빨간 실선 = 같은 원리' }, { color: REL_COLOR.name, label: '초록 점선 = 이름만 같음' }],
+  subject: [{ color: COLOR.c1, label: '1학년 과목' }, { color: COLOR.c2, label: '2학년 과목' },
+  { color: COLOR.c3, label: '용어사전에 정리된 원리 연결' }, { color: COLOR.edgeStrong, label: '회색 선 굵기 = 공유 개념 + 교차 링크 수' }],
+  cloud: [{ color: CLOUD_STEPS[0], label: '연결 적음' }, { color: CLOUD_STEPS[2], label: '보통' }, { color: CLOUD_STEPS[3], label: '연결 많음 (글자도 큼)' }],
 };
 
 /** 범례: 색 원 + 이름. 색만으로 구분하지 않도록 늘 글자를 붙인다 */
-const Legend = memo(function Legend({items}: {items: {color: string; label: string; ring?: boolean}[]}) {
+const Legend = memo(function Legend({ items }: { items: { color: string; label: string; ring?: boolean }[] }) {
   return (
     <HStack gap={4} wrap="wrap" paddingInline={3} paddingBlock={1.5} vAlign="center">
       {items.map(it => (
         <HStack key={it.label} gap={1} vAlign="center">
           {/* 그래프와 같은 데이터 색을 쓰려고 색만 지정한다 (Astryx Icon의 색 목록에는 데이터 색이 없음) */}
-          <Icon icon={Circle} size="sm" fill={it.ring ? 'none' : 'currentColor'} style={{color: it.color}} />
+          <Icon icon={Circle} size="sm" fill={it.ring ? 'none' : 'currentColor'} style={{ color: it.color }} />
           <Text type="supporting" color="secondary">{it.label}</Text>
         </HStack>
       ))}
@@ -66,10 +67,14 @@ const Legend = memo(function Legend({items}: {items: {color: string; label: stri
   );
 });
 
-const Intro = memo(function Intro({view, layoutMode, wiki, onOpen, onDetail}: {view: View; layoutMode: WikiLayoutMode; wiki: Wiki; onOpen: (id: string) => void; onDetail: (n: ReactNode) => void}) {
-  const {links, bridgeByPair} = useSubjectLinks(wiki);
+const Intro = memo(function Intro({ view, layoutMode, wiki, onOpen, onDetail }: { view: View; layoutMode: WikiLayoutMode; wiki: Wiki; onOpen: (id: string) => void; onDetail: (n: ReactNode) => void }) {
+  const { links, bridgeByPair } = useSubjectLinks(wiki);
   const topConcepts = useMemo(
     () => [...wiki.nodes].filter(n => n.kind === 'concepts').sort((a, b) => b.degree - a.degree).slice(0, 15),
+    [wiki],
+  );
+  const pdfNodes = useMemo(
+    () => wiki.nodes.filter(n => n.source === 'pdf'),
     [wiki],
   );
   const sortedLinks = useMemo(() => [...links].sort((a, b) => b.weight - a.weight), [links]);
@@ -89,14 +94,24 @@ const Intro = memo(function Intro({view, layoutMode, wiki, onOpen, onDetail}: {v
         </Text>
         <Text type="supporting" color="secondary">
           {layoutMode === 'embedding'
-            ? '오른쪽 상단 토글로 기존 "과목 군집 배치"와 비교해 볼 수 있습니다. 색은 그 페이지를 다룬 과목의 학년입니다.'
+            ? '오른쪽 상단 토글로 기존 "과목 군집 배치"와 비교해 볼 수 있습니다. 색은 그 페이지를 다룬 과목의 학년이며, 새로 추가한 PDF 요약은 노란색 노드로 표시됩니다.'
             : '노드는 과목별 군집(회색 영역)으로 모여 있습니다. 여러 과목에 걸친 개념은 그 과목들 사이 가운데에 놓여 군집을 잇는 다리가 됩니다.'}
         </Text>
+        {pdfNodes.length > 0 && (
+          <VStack gap={1}>
+            <Heading level={4}>추가된 PDF 자료요약 ({pdfNodes.length}개 · 노란색 노드)</Heading>
+            <Table data={pdfNodes} idKey="id" density="compact" hasHover columns={[
+              { key: 'title', header: '요약 문서', renderCell: n => <PageLink wiki={wiki} id={n.id} onOpen={onOpen} /> },
+              { key: 'summaryFile', header: '파일', renderCell: n => n.summaryFile ?? '-' },
+              { key: 'degree', header: '연결', align: 'end' },
+            ]} />
+          </VStack>
+        )}
         <Heading level={4}>연결이 많은 개념</Heading>
         <Table data={topConcepts} idKey="id" density="compact" hasHover columns={[
-          {key: 'title', header: '개념', renderCell: n => <PageLink wiki={wiki} id={n.id} onOpen={onOpen} />},
-          {key: 'degree', header: '연결', align: 'end'},
-          {key: 'subjects', header: '과목', renderCell: n => n.subjects.map(wiki.subjectLabel).join(', ')},
+          { key: 'title', header: '개념', renderCell: n => <PageLink wiki={wiki} id={n.id} onOpen={onOpen} /> },
+          { key: 'degree', header: '연결', align: 'end' },
+          { key: 'subjects', header: '과목', renderCell: n => n.subjects.map(wiki.subjectLabel).join(', ') },
         ]} />
       </VStack>
     );
@@ -105,7 +120,7 @@ const Intro = memo(function Intro({view, layoutMode, wiki, onOpen, onDetail}: {v
     return (
       <VStack gap={2}>
         <Heading level={3}>같은 말, 다른 뜻</Heading>
-        <Text>용어사전의 동음이의어 {wiki.homonyms.length}개를 용어 → 분야별 뜻 순서로 그렸습니다. 노드를 누르면 오른쪽 패널에서 근거 위키 페이지를 볼 수 있습니다.</Text>
+        <Text>용어사전의 동음이의어 {wiki.homonyms.length}개를 중앙 파란 노드(용어) 기준 정n각형(뜻의 수)으로 배치하고, 꼭짓점 사이의 선으로 관계를 표시했습니다.</Text>
         <Text type="supporting" color="secondary">뜻끼리 이은 빨간 실선은 같은 원리(예: 자료구조 스택 ↔ JS Call Stack), 초록 점선은 이름만 같은 경우(예: 자료구조 힙 ↔ 메모리 힙)입니다. 같은 원리 여부는 용어사전 "과목을 넘나드는 같은 원리" 표로 판단합니다.</Text>
         <Heading level={4}>용어 목록</Heading>
         <VStack gap={0.5}>
@@ -135,15 +150,15 @@ const Intro = memo(function Intro({view, layoutMode, wiki, onOpen, onDetail}: {v
       <Text type="supporting" color="secondary">위의 "과목 강조"로 한 과목의 용어만 밝게 볼 수 있습니다.</Text>
       <Heading level={4}>전체 용어 (표)</Heading>
       <Table data={sortedWords} idKey="id" density="compact" hasHover columns={[
-        {key: 'id', header: '용어', renderCell: d => <PageLink wiki={wiki} id={d.id} onOpen={onOpen} />},
-        {key: 'deg', header: '연결', align: 'end', renderCell: d => wiki.byId.get(d.id)!.degree},
-        {key: 'courses', header: '과목'},
+        { key: 'id', header: '용어', renderCell: d => <PageLink wiki={wiki} id={d.id} onOpen={onOpen} /> },
+        { key: 'deg', header: '연결', align: 'end', renderCell: d => wiki.byId.get(d.id)!.degree },
+        { key: 'courses', header: '과목' },
       ]} />
     </VStack>
   );
 });
 
-type StatusHandle = {set: (s: string | null) => void};
+type StatusHandle = { set: (s: string | null) => void };
 
 /** 상태 문구를 Explorer와 분리해 호버·줌 시 다른 컴포넌트가 재렌더되지 않게 한다 */
 const StatusBar = memo(forwardRef<StatusHandle, {
@@ -153,10 +168,23 @@ const StatusBar = memo(forwardRef<StatusHandle, {
   showLayoutToggle: boolean;
   layoutMode: WikiLayoutMode;
   onLayoutModeChange: (m: WikiLayoutMode) => void;
+  showCloudToggle: boolean;
+  cloudMode: CloudViewMode;
+  onCloudModeChange: (m: CloudViewMode) => void;
 }>(
-  function StatusBar({hint, isPanelOpen, onOpenPanel, showLayoutToggle, layoutMode, onLayoutModeChange}, ref) {
+  function StatusBar({
+    hint,
+    isPanelOpen,
+    onOpenPanel,
+    showLayoutToggle,
+    layoutMode,
+    onLayoutModeChange,
+    showCloudToggle,
+    cloudMode,
+    onCloudModeChange,
+  }, ref) {
     const [status, setStatus] = useState<string | null>(null);
-    useImperativeHandle(ref, () => ({set: setStatus}), []);
+    useImperativeHandle(ref, () => ({ set: setStatus }), []);
     return (
       <HStack paddingInline={3} paddingBlock={1} vAlign="center" hAlign="between" gap={2}>
         <Text type="supporting" color={status ? 'primary' : 'secondary'} maxLines={1}>{status ?? hint}</Text>
@@ -167,6 +195,14 @@ const StatusBar = memo(forwardRef<StatusHandle, {
                 onClick={() => onLayoutModeChange('embedding')} />
               <Button label="과목 군집" size="sm" variant={layoutMode === 'subject' ? 'primary' : 'ghost'}
                 onClick={() => onLayoutModeChange('subject')} />
+            </>
+          )}
+          {showCloudToggle && (
+            <>
+              <Button label="클라우드" size="sm" variant={cloudMode === 'cloud' ? 'primary' : 'ghost'}
+                onClick={() => onCloudModeChange('cloud')} />
+              <Button label="빈도 랭킹" size="sm" variant={cloudMode === 'ranking' ? 'primary' : 'ghost'}
+                onClick={() => onCloudModeChange('ranking')} />
             </>
           )}
           {!isPanelOpen && (
@@ -196,7 +232,7 @@ const Sidebar = memo(function Sidebar({
   view: View;
   query: string;
   subject: string | null;
-  subjectOptions: {value: string; label: string}[];
+  subjectOptions: { value: string; label: string }[];
   isNavCollapsed: boolean;
   hasWiki: boolean;
   onNavCollapsedChange: (v: boolean) => void;
@@ -207,7 +243,7 @@ const Sidebar = memo(function Sidebar({
   onSwitchView: (v: string) => void;
 }) {
   const collapsible = useMemo(
-    () => ({hasButton: true, buttonLabel: '사이드바 접기/펼치기', isCollapsed: isNavCollapsed, onCollapsedChange: onNavCollapsedChange}),
+    () => ({ hasButton: true, buttonLabel: '사이드바 접기/펼치기', isCollapsed: isNavCollapsed, onCollapsedChange: onNavCollapsedChange }),
     [isNavCollapsed, onNavCollapsedChange],
   );
   return (
@@ -238,7 +274,8 @@ export default function Explorer() {
   const [error, setError] = useState<string | null>(null);
   const [view, setView] = useState<View>('wiki');
   const [layoutMode, setLayoutMode] = useState<WikiLayoutMode>('embedding');
-  const [detail, setDetail] = useState<{key: string; node: ReactNode} | null>(null);
+  const [cloudMode, setCloudMode] = useState<CloudViewMode>('cloud');
+  const [detail, setDetail] = useState<{ key: string; node: ReactNode } | null>(null);
   const statusRef = useRef<StatusHandle>(null);
   const [query, setQuery] = useState('');
   const [subject, setSubject] = useState<string | null>(null);
@@ -253,10 +290,11 @@ export default function Explorer() {
 
   const setStatus = useCallback((s: string | null) => { statusRef.current?.set(s); }, []);
   const openPanel = useCallback(() => setPanelOpen(true), []);
+  const clearFocus = useCallback(() => setFocusId(null), []);
 
   // 무언가를 눌러 자세히 볼 때는 접어 둔 패널도 다시 연다 (콜백 참조를 고정해 hover/zoom 시 하위 그래프 재렌더 방지)
   const showDetail = useCallback((node: ReactNode, key = String(Date.now())) => {
-    setDetail({key, node});
+    setDetail({ key, node });
     setPanelOpen(true);
   }, []);
   const handleDetail = useCallback((node: ReactNode, key?: string) => showDetail(node, key), [showDetail]);
@@ -285,14 +323,14 @@ export default function Explorer() {
   }, []);
   // 검색은 지금 보고 있는 화면에 맡긴다: 화면이 결과를 찾아 그 영역을 확대한다
   const search = useCallback(() => {
-    if (query.trim()) setSearchReq({q: query.trim(), n: Date.now()});
+    if (query.trim()) setSearchReq({ q: query.trim(), n: Date.now() });
   }, [query]);
   const onSearchDone = useCallback((found: boolean) => {
     if (!found) showDetail(<Text>"{searchReqRef.current?.q}"에 맞는 항목이 이 화면에 없습니다.</Text>);
   }, [showDetail]);
 
   const subjectOptions = useMemo(
-    () => (wiki?.subjects ?? []).map(s => ({value: s.id, label: `${s.label} (${s.semester})`})), [wiki]);
+    () => (wiki?.subjects ?? []).map(s => ({ value: s.id, label: `${s.label} (${s.semester})` })), [wiki]);
 
   const viewProps = useMemo(() => wiki && ({
     wiki,
@@ -336,12 +374,15 @@ export default function Explorer() {
               showLayoutToggle={view === 'wiki'}
               layoutMode={layoutMode}
               onLayoutModeChange={setLayoutMode}
+              showCloudToggle={view === 'cloud'}
+              cloudMode={cloudMode}
+              onCloudModeChange={setCloudMode}
             />
-            <StackItem size="fill">
-              {viewProps && view === 'wiki' && <WikiGraph {...viewProps} layoutMode={layoutMode} />}
+            <StackItem size="fill" style={{ minHeight: 0, overflow: 'hidden' }}>
+              {viewProps && view === 'wiki' && <WikiGraph {...viewProps} layoutMode={layoutMode} onClearFocus={clearFocus} />}
               {viewProps && view === 'homonym' && <HomonymGraph {...viewProps} />}
               {viewProps && view === 'subject' && <SubjectMap {...viewProps} />}
-              {viewProps && view === 'cloud' && <WordCloud {...viewProps} />}
+              {viewProps && view === 'cloud' && <WordCloud {...viewProps} cloudMode={cloudMode} />}
             </StackItem>
             <Legend items={LEGEND_BY_VIEW[view]} />
             {wiki && <AskBar wiki={wiki} onOpen={openPage} onDetail={handleDetail} onReload={reloadWiki} />}

@@ -97,13 +97,33 @@ def build():
                             "fromPages": [p for p in links(r[0]) if p in nodes],
                             "toPages": [p for p in links(r[1]) if p in nodes]})
 
-    # 3. 전체 용어 (워드 클라우드)
+    # 3. 전체 용어 (워드 클라우드 + 실제 본문 출현 빈도 랭킹)
+    lower_bodies = [b.lower() for b in bodies.values()]
     words = []
     part3 = next(v for k, v in sec.items() if k.startswith("3."))
     for r in table_rows(part3):
         ls = links(r[0])
         if ls and ls[0] in nodes:
-            words.append({"id": ls[0], "def": r[1], "courses": r[2] if len(r) > 2 else ""})
+            wid = ls[0]
+            title = nodes[wid]["title"]
+            raw_terms = [wid, title.split("(")[0].strip()]
+            m_en = re.search(r"\(([^)]+)\)", title)
+            if m_en:
+                raw_terms.append(m_en.group(1).strip())
+            terms = []
+            for t in raw_terms:
+                low = t.strip().lower()
+                if len(low) >= 2 and low not in terms:
+                    terms.append(low)
+            pat = re.compile("|".join(re.escape(t) for t in sorted(terms, key=len, reverse=True)))
+            mentions, page_hits = 0, 0
+            for txt in lower_bodies:
+                cnt = len(pat.findall(txt))
+                if cnt:
+                    mentions += cnt
+                    page_hits += 1
+            words.append({"id": wid, "def": r[1], "courses": r[2] if len(r) > 2 else "",
+                          "mentions": mentions, "pageHits": page_hits})
 
     # 과목 연결: 두 과목이 함께 다루는 개념 수
     subj_keys = sorted({s for n in nodes.values() for s in n["subjects"]})

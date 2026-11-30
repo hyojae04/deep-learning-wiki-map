@@ -109,12 +109,6 @@ class IngestQuery(BaseModel):
     kind: str = Field(default="concepts")
 
 
-class ClusterRename(BaseModel):
-    level: str = Field(pattern="^(macro|mid)$")
-    id: str = Field(min_length=1, max_length=40)
-    label: str = Field(default="", max_length=80)  # 빈 문자열이면 autoLabel로 복원
-
-
 MISSING_SCORE_THRESHOLD = 0.83
 STOPWORDS = {"뭐야", "무엇", "무엇인가", "어디에", "어떻게", "왜", "알려줘", "설명해줘", "설명", "차이", "비교", "정의", "예시", "실제로", "쓰여", "사용"}
 
@@ -356,6 +350,8 @@ async def ingest_pdf(
             data=data,
             chunks=chunks,
             emb=emb,
+            source="pdf",
+            source_file=filename,
         )
         _rebuild_graph_index(new_data, new_chunks, new_emb)
 
@@ -401,6 +397,8 @@ async def ingest_query(req: IngestQuery):
             data=data,
             chunks=chunks,
             emb=emb,
+            source="query",
+            source_file=question[:60],
         )
         _rebuild_graph_index(new_data, new_chunks, new_emb)
 
@@ -411,31 +409,6 @@ async def ingest_query(req: IngestQuery):
         "usedLlm": used_llm,
         "note": note,
     }
-
-
-@app.post("/api/clusters/rename")
-async def rename_cluster(req: ClusterRename):
-    """대분류(macro) 또는 중분류(mid) 군집 이름을 수정하거나 자동 이름으로 복원해 public/data.json에 저장한다."""
-    async with _ingest_lock:
-        data_path = ROOT / "public" / "data.json"
-        disk_data = json.loads(data_path.read_text(encoding="utf-8"))
-        hierarchy = disk_data.get("hierarchy") or {}
-        items = hierarchy.get(req.level, [])
-        target = next((c for c in items if c["id"] == req.id), None)
-        if target is None:
-            raise HTTPException(status_code=404, detail=f"군집을 찾을 수 없습니다: {req.level}/{req.id}")
-
-        new_label = req.label.strip()
-        if new_label:
-            target["label"] = new_label
-            target["custom"] = True
-        else:
-            target["label"] = target.get("autoLabel", target["label"])
-            target["custom"] = False
-
-        data_path.write_text(json.dumps(disk_data, ensure_ascii=False), encoding="utf-8")
-        data["hierarchy"] = hierarchy
-        return {"id": target["id"], "level": req.level, "label": target["label"], "custom": target["custom"]}
 
 
 if __name__ == "__main__":

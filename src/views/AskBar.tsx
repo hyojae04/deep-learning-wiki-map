@@ -9,7 +9,7 @@ import {Icon} from '@astryxdesign/core/Icon';
 import {Link} from '@astryxdesign/core/Link';
 import {Markdown} from '@astryxdesign/core/Markdown';
 import {Selector} from '@astryxdesign/core/Selector';
-import {Table} from '@astryxdesign/core/Table';
+import {Table, pixel} from '@astryxdesign/core/Table';
 import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {VStack} from '@astryxdesign/core/VStack';
@@ -71,7 +71,7 @@ function AnswerPanel({
       )}
       <Heading level={4}>근거 ({rows.length})</Heading>
       <Table data={rows} idKey="n" density="compact" verticalAlign="top" columns={[
-        {key: 'n', header: '#', width: 32},
+        {key: 'n', header: '#', width: pixel(32)},
         {key: 'title', header: '근거', renderCell: s => (
           <VStack gap={0.5}>
             {wiki.byId.has(s.page)
@@ -80,7 +80,7 @@ function AnswerPanel({
             <Text type="supporting" color="secondary" maxLines={2}>{s.via} · {s.text}</Text>
           </VStack>
         )},
-        {key: 'score', header: '유사도', align: 'end', width: 64},
+        {key: 'score', header: '유사도', align: 'end', width: pixel(64)},
       ]} />
     </VStack>
   );
@@ -106,7 +106,7 @@ function CreatedWikiPanel({wiki, res, onOpen}: {wiki: Wiki; res: QueryIngestResu
             columns={[
               {key: 'title', header: '개념', renderCell: r => <Link onClick={() => onOpen(r.id)}>{r.title}</Link>},
               {key: 'via', header: '근거'},
-              {key: 'score', header: '유사도', align: 'end', width: 64},
+              {key: 'score', header: '유사도', align: 'end', width: pixel(64)},
             ]}
           />
         </VStack>
@@ -306,7 +306,7 @@ const AskBar = memo(function AskBar({
             isDisabled={addingWiki}
             width="100%"
           />
-          {addError && <Text type="supporting" color="negative">{addError}</Text>}
+          {addError && <Text type="supporting" color="accent">{addError}</Text>}
           <HStack gap={2} hAlign="end">
             <Button
               label="취소"

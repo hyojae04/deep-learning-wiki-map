@@ -6,6 +6,7 @@ CLI 실행:
 """
 import argparse
 from collections import Counter
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -441,18 +442,21 @@ def commit_wiki_page(
     data: dict,
     chunks: list[dict],
     emb: np.ndarray,
+    source: str = "pdf",
+    source_file: str | None = None,
 ) -> tuple[dict, np.ndarray, list[dict], dict]:
     """생성된 위키 문서를 디스크(wiki_uploads, public/data.json, public/bodies, index/)에 증분 반영한다."""
-    # 1. 마크다운 원본 보관 (wiki_uploads/ 및 로컬 study-wiki 존재 시 동시 저장)
+    # 1. 마크다운 원본 보관 (PDF는 <제목>_자료요약.md 형식으로 트래킹)
     safe_name = re.sub(r'[\\/:*?"<>|]+', "_", page_id).strip() or "untitled"
+    summary_filename = f"{safe_name}_자료요약.md" if source == "pdf" else f"{safe_name}.md"
     uploads_dir = ROOT / "wiki_uploads"
     uploads_dir.mkdir(exist_ok=True)
-    saved_path = uploads_dir / f"{safe_name}.md"
+    saved_path = uploads_dir / summary_filename
     saved_path.write_text(markdown, encoding="utf-8")
 
     local_wiki_dir = Path.home() / "Documents/study-wiki/wiki" / kind
     if local_wiki_dir.exists():
-        (local_wiki_dir / f"{safe_name}.md").write_text(markdown, encoding="utf-8")
+        (local_wiki_dir / summary_filename).write_text(markdown, encoding="utf-8")
 
     # 2. 노드 추가 또는 갱신
     nodes: list[dict] = list(data["nodes"])
@@ -464,6 +468,7 @@ def commit_wiki_page(
     subjects = [s for s in subjects if s in valid_subject_ids]
     years = {s[0] for s in subjects if s}
     year = "both" if len(years) > 1 else (next(iter(years)) if years else "none")
+    added_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
     if page_id in by_id:
         node = by_id[page_id]
@@ -475,6 +480,11 @@ def commit_wiki_page(
         node["kind"] = kind
         node["subjects"] = subjects
         node["year"] = year
+        node["source"] = source
+        node["summaryFile"] = summary_filename
+        if source_file:
+            node["sourceFile"] = source_file
+        node["addedAt"] = added_at
     else:
         body_idx = max((n.get("bodyIdx", -1) for n in nodes), default=-1) + 1
         node = {
@@ -485,6 +495,10 @@ def commit_wiki_page(
             "degree": 0,
             "year": year,
             "bodyIdx": body_idx,
+            "source": source,
+            "summaryFile": summary_filename,
+            **({"sourceFile": source_file} if source_file else {}),
+            "addedAt": added_at,
         }
         nodes.append(node)
         by_id[page_id] = node
@@ -639,6 +653,8 @@ def ingest_pdf_cli():
         data=data,
         chunks=chunks,
         emb=emb,
+        source="pdf",
+        source_file=pdf_path.name,
     )
 
     print(f"완료: '{title}' ({page_count}p) → {summary['savedPath']}")

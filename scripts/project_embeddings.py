@@ -1,5 +1,6 @@
 """index/embeddings.npy의 실제 384차원 e5-small 임베딩을 페이지별로 집계하고
-코사인 거리 기반 t-SNE(init='pca')로 2D 좌표를 계산해 public/data.json의 각 노드에 embPos=[x, y]를 저장한다.
+코사인 거리 기반 t-SNE(init='pca')로 2D 좌표(embPos)와 의미 유사 이웃 엣지(embEdges)를 계산해
+public/data.json에 저장한다.
 
 실행: .venv/bin/python scripts/project_embeddings.py
 """
@@ -64,12 +65,10 @@ def project_2d(page_vecs: np.ndarray, scale: float = 620.0) -> np.ndarray:
                 random_state=42,
             ).fit_transform(page_vecs)
         except Exception:
-            # sklearn 미설치 시 순수 NumPy PCA 폴백
             centered = page_vecs - page_vecs.mean(axis=0, keepdims=True)
             _, _, vt = np.linalg.svd(centered, full_matrices=False)
             coords = centered @ vt[:2].T
 
-    # 중심을 원점에 맞추고 [-scale, scale] 범위로 정규화
     coords = coords - coords.mean(axis=0, keepdims=True)
     max_abs = float(np.max(np.abs(coords))) or 1.0
     coords = (coords / max_abs) * scale
@@ -79,12 +78,16 @@ def project_2d(page_vecs: np.ndarray, scale: float = 620.0) -> np.ndarray:
 def attach_embedding_layout(data: dict, chunks: list[dict], emb: np.ndarray) -> dict:
     """data['nodes']에 실제 임베딩 2D 좌표(embPos)와 임베딩 최근접 이웃(embEdges)을 추가한다."""
     nodes = data["nodes"]
+    data.pop("hierarchy", None)
+    for n in nodes:
+        n.pop("macroId", None)
+        n.pop("midId", None)
+
     node_indices, page_vecs = compute_page_embeddings(nodes, chunks, emb)
     if not node_indices:
         return data
 
     coords = project_2d(page_vecs)
-    # 페이지 간 코사인 유사도 행렬로 의미상 가장 가까운 상위 2개 이웃 엣지 추출 (시각화용)
     sim = page_vecs @ page_vecs.T
     np.fill_diagonal(sim, -1.0)
 
