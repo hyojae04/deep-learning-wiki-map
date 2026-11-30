@@ -5,6 +5,7 @@
   "scripts": {
     "data": "python3 scripts/build_data.py",
     "index": ".venv/bin/python scripts/build_index.py",
+    "ingest": ".venv/bin/python scripts/ingest_pdf.py",
     "server": ".venv/bin/python scripts/server.py",
     "dev": "vite",
     "build": "vite build",

@@ -1,4 +1,4 @@
-import {useEffect, useMemo, useRef, useState} from 'react';
+import {memo, useEffect, useMemo, useRef, useState} from 'react';
 import {motion} from 'motion/react';
 import * as d3 from 'd3';
 import {Heading} from '@astryxdesign/core/Heading';
@@ -14,13 +14,18 @@ import {BridgeTable, PageLink} from './panels';
 
 type S = Subject & {x: number; y: number; ang: number; r: number};
 export type SLink = {source: string; target: string; key: string; concepts: string[]; crossLinks: number; weight: number};
+type SubjectLinksResult = {links: SLink[]; bridgeByPair: Map<string, Bridge[]>; adj: Map<string, Set<string>>};
 
 const pairKey = (a: string, b: string) => [a, b].sort().join('|');
 const subjectColor = (s: Subject) => (s.semester[0] === '1' ? COLOR.c1 : COLOR.c2);
+const subjectLinksCache = new WeakMap<Wiki, SubjectLinksResult>();
 
 /** 과목 쌍별 연결과, 용어사전 "과목을 넘나드는 같은 원리" 표의 줄을 과목 쌍으로 묶은 것 */
-export function useSubjectLinks(wiki: Wiki) {
+export function useSubjectLinks(wiki: Wiki): SubjectLinksResult {
   return useMemo(() => {
+    const cached = subjectLinksCache.get(wiki);
+    if (cached) return cached;
+
     const bridgeByPair = new Map<string, Bridge[]>();
     wiki.bridges.forEach(b => {
       const A = new Set(b.fromPages.flatMap(p => wiki.byId.get(p)!.subjects));
@@ -33,13 +38,24 @@ export function useSubjectLinks(wiki: Wiki) {
       }));
     });
     const links: SLink[] = wiki.subjectLinks.map(l => ({...l, key: pairKey(l.source, l.target), weight: l.concepts.length + l.crossLinks}));
+    const existingKeys = new Set(links.map(l => l.key));
     bridgeByPair.forEach((_, k) => {
-      if (!links.some(l => l.key === k)) {
+      if (!existingKeys.has(k)) {
         const [a, b] = k.split('|');
         links.push({source: a, target: b, key: k, concepts: [], crossLinks: 0, weight: 1});
       }
     });
-    return {links: links.sort((a, b) => a.weight - b.weight), bridgeByPair};
+    links.sort((a, b) => a.weight - b.weight);
+    const adj = new Map<string, Set<string>>();
+    links.forEach(l => {
+      if (!adj.has(l.source)) adj.set(l.source, new Set());
+      if (!adj.has(l.target)) adj.set(l.target, new Set());
+      adj.get(l.source)!.add(l.target);
+      adj.get(l.target)!.add(l.source);
+    });
+    const result = {links, bridgeByPair, adj};
+    subjectLinksCache.set(wiki, result);
+    return result;
   }, [wiki]);
 }
 
@@ -75,7 +91,7 @@ export function PairTable({wiki, rows, onPick}: {wiki: Wiki; rows: SLink[]; onPi
   );
 }
 
-export default function SubjectMap({wiki, onOpen, onDetail, onStatus, subject, search, onSearchDone}: ViewProps) {
+const SubjectMap = memo(function SubjectMap({wiki, onOpen, onDetail, onStatus, subject, search, onSearchDone}: ViewProps) {
   const svgRef = useRef<SVGSVGElement>(null);
   const gRef = useRef<SVGGElement>(null);
   const {w, h} = useSize(svgRef);
@@ -83,7 +99,7 @@ export default function SubjectMap({wiki, onOpen, onDetail, onStatus, subject, s
   const [hover, setHover] = useState<{link?: SLink; subj?: string} | null>(null);
   // 검색으로 고른 것: 과목 하나, 또는 개념 하나를 다루는 과목들
   const [picked, setPicked] = useState<{subj?: string; subjects?: Set<string>} | null>(null);
-  const {links, bridgeByPair} = useSubjectLinks(wiki);
+  const {links, bridgeByPair, adj} = useSubjectLinks(wiki);
 
   const R = 300; // 원 반지름 (화면 맞춤으로 크기를 조절한다)
   const subs: S[] = useMemo(() => wiki.subjects.map((s, i, a) => {
@@ -93,7 +109,7 @@ export default function SubjectMap({wiki, onOpen, onDetail, onStatus, subject, s
   const sMap = useMemo(() => new Map(subs.map(s => [s.id, s])), [subs]);
   const width = useMemo(() => d3.scaleSqrt().domain([1, d3.max(links, l => l.weight)!]).range([1, 12]), [links]);
 
-  useEffect(() => { if (w) zoom.fit(subs.flatMap(s => [{x: s.x - 150, y: s.y}, {x: s.x + 150, y: s.y + 30}]), w, h, 20); }, [w, h, subs]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (w) zoom.fit(subs.flatMap(s => [{x: s.x - 150, y: s.y}, {x: s.x + 150, y: s.y + 30}]), w, h, 20); }, [w, h, subs, zoom]);
 
   const arc = (l: SLink) => {
     const a = sMap.get(l.source)!, b = sMap.get(l.target)!;
@@ -105,9 +121,10 @@ export default function SubjectMap({wiki, onOpen, onDetail, onStatus, subject, s
     : group ? group.has(l.source) && group.has(l.target)
     : focusSubj ? l.source === focusSubj || l.target === focusSubj : false);
   const anyFocus = !!hover?.link || !!focusSubj || !!group;
+  const focusAdj = focusSubj ? adj.get(focusSubj) : undefined;
   const subjOn = (s: S) => !anyFocus || (hover?.link ? s.id === hover.link.source || s.id === hover.link.target
     : group ? group.has(s.id)
-    : s.id === focusSubj || links.some(l => linkOn(l) && (l.source === s.id || l.target === s.id)));
+    : s.id === focusSubj || !!focusAdj?.has(s.id));
 
   const pick = (l: SLink) => onDetail(<PairDetail wiki={wiki} l={l} bridges={bridgeByPair.get(l.key) ?? []} onOpen={onOpen} />);
   const showSubject = (s: S) => {
@@ -191,4 +208,6 @@ export default function SubjectMap({wiki, onOpen, onDetail, onStatus, subject, s
       </g>
     </svg>
   );
-}
+});
+
+export default SubjectMap;

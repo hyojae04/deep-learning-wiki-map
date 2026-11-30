@@ -129,10 +129,18 @@ def build():
                       "crossLinks": cross.get((a, b), 0)}
                      for (a, b) in sorted(set(shared) | set(cross))]
 
+    node_list = list(nodes.values())
+    bodies_dir = ROOT / "public" / "bodies"
+    bodies_dir.mkdir(parents=True, exist_ok=True)
+    for stale in bodies_dir.glob("*.md"):
+        stale.unlink()
+    for idx, n in enumerate(node_list):
+        n["bodyIdx"] = idx
+        (bodies_dir / f"{idx}.md").write_text(bodies[n["id"]], encoding="utf-8")
+
     data = {
-        "nodes": list(nodes.values()),
+        "nodes": node_list,
         "edges": [{"source": a, "target": b} for a, b in sorted(edges)],
-        "bodies": bodies,
         "homonyms": homonyms,
         "bridges": bridges,
         "words": words,
@@ -150,7 +158,7 @@ def build():
     out.parent.mkdir(exist_ok=True)
     out.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     print(f"페이지 {len(nodes)} · 링크 {len(edges)} · 동음이의어 {len(homonyms)} · "
-          f"과목 연결 {len(bridges)} · 용어 {len(words)} · 과목 {len(subjects)} → {out.name}")
+          f"과목 연결 {len(bridges)} · 용어 {len(words)} · 과목 {len(subjects)} → {out.name} + bodies/{len(node_list)}개")
 
 
 if __name__ == "__main__":

@@ -1,10 +1,11 @@
+import {useEffect, useState} from 'react';
 import {Heading} from '@astryxdesign/core/Heading';
 import {Link} from '@astryxdesign/core/Link';
 import {Markdown} from '@astryxdesign/core/Markdown';
 import {Table} from '@astryxdesign/core/Table';
 import {Text} from '@astryxdesign/core/Text';
 import {VStack} from '@astryxdesign/core/VStack';
-import {wikiToMarkdown, type Bridge, type Homonym, type Wiki} from '../lib/data';
+import {getCachedBody, loadBody, wikiToMarkdown, type Bridge, type Homonym, type Wiki} from '../lib/data';
 import {termRelations} from '../lib/relations';
 
 type Open = (id: string) => void;
@@ -30,6 +31,20 @@ export function PageLink({wiki, id, onOpen}: {wiki: Wiki; id: string; onOpen: Op
 
 export function PageDetail({wiki, id, onOpen}: {wiki: Wiki; id: string; onOpen: Open}) {
   const n = wiki.byId.get(id);
+  const [body, setBody] = useState<string | undefined>(() => getCachedBody(wiki, id));
+
+  useEffect(() => {
+    const cached = getCachedBody(wiki, id);
+    if (cached !== undefined) {
+      setBody(cached);
+      return;
+    }
+    let alive = true;
+    setBody(undefined);
+    loadBody(wiki, id).then(text => { if (alive) setBody(text); });
+    return () => { alive = false; };
+  }, [wiki, id]);
+
   if (!n) return null;
   const kind = n.kind === 'concepts' ? '개념' : n.kind === 'courses' ? '강의 노트' : '시험 대비';
   return (
@@ -37,7 +52,9 @@ export function PageDetail({wiki, id, onOpen}: {wiki: Wiki; id: string; onOpen: 
       <Text type="supporting" color="secondary">
         {kind} · 연결 {n.degree}개 · {n.subjects.map(wiki.subjectLabel).join(', ') || '과목 없음'}
       </Text>
-      <WikiMarkdown wiki={wiki} text={wiki.bodies[id] ?? ''} onOpen={onOpen} />
+      {body === undefined
+        ? <Text color="secondary">본문을 불러오는 중…</Text>
+        : <WikiMarkdown wiki={wiki} text={body} onOpen={onOpen} />}
     </VStack>
   );
 }

@@ -5,6 +5,7 @@ export type WikiNode = {
   subjects: string[];
   degree: number;
   year: '1' | '2' | 'both' | 'none';
+  bodyIdx?: number;
 };
 export type Sense = {where: string; meaning: string; pages: string[]};
 export type Homonym = {term: string; note: string; senses: Sense[]};
@@ -15,7 +16,7 @@ export type SubjectLink = {source: string; target: string; concepts: string[]; c
 export type WikiData = {
   nodes: WikiNode[];
   edges: {source: string; target: string}[];
-  bodies: Record<string, string>;
+  bodies?: Record<string, string>;
   homonyms: Homonym[];
   bridges: Bridge[];
   words: Word[];
@@ -25,8 +26,46 @@ export type WikiData = {
 
 export type Wiki = WikiData & {byId: Map<string, WikiNode>; subjectLabel: (id: string) => string};
 
-export async function loadWiki(): Promise<Wiki> {
-  const data: WikiData = await (await fetch('/data.json')).json();
+const bodyCache = new Map<string, string>();
+const bodyInflight = new Map<string, Promise<string>>();
+
+export function getCachedBody(wiki: Wiki, id: string): string | undefined {
+  if (bodyCache.has(id)) return bodyCache.get(id);
+  const inline = wiki.bodies?.[id];
+  if (inline !== undefined) {
+    bodyCache.set(id, inline);
+    return inline;
+  }
+  return undefined;
+}
+
+/** 위키 본문은 초기 로딩에서 분리해 페이지 클릭 시 온디맨드로 불러오고 메모리에 캐싱한다 */
+export function loadBody(wiki: Wiki, id: string): Promise<string> {
+  const cached = getCachedBody(wiki, id);
+  if (cached !== undefined) return Promise.resolve(cached);
+  const inflight = bodyInflight.get(id);
+  if (inflight) return inflight;
+  const idx = wiki.byId.get(id)?.bodyIdx;
+  if (idx === undefined) return Promise.resolve('');
+  const p = fetch(`/bodies/${idx}.md`)
+    .then(r => (r.ok ? r.text() : ''))
+    .then(text => {
+      bodyCache.set(id, text);
+      bodyInflight.delete(id);
+      return text;
+    })
+    .catch(() => {
+      bodyInflight.delete(id);
+      return '';
+    });
+  bodyInflight.set(id, p);
+  return p;
+}
+
+export async function loadWiki(bust = false): Promise<Wiki> {
+  const url = bust ? `/data.json?t=${Date.now()}` : '/data.json';
+  const data: WikiData = await (await fetch(url, bust ? {cache: 'no-store'} : undefined)).json();
+  if (bust) bodyCache.clear();
   const byId = new Map(data.nodes.map(n => [n.id, n]));
   const subjById = new Map(data.subjects.map(s => [s.id, s]));
   return {...data, byId, subjectLabel: id => subjById.get(id)?.label ?? id};
