@@ -1,0 +1,157 @@
+"""위키 폴더를 읽어 시각화용 public/data.json을 만든다.
+실행: python3 scripts/build_data.py [위키 폴더 경로]  (기본: ~/Documents/study-wiki/wiki)"""
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+WIKI = Path(sys.argv[1]).expanduser() if len(sys.argv) > 1 else Path.home() / "Documents/study-wiki/wiki"
+if not (WIKI / "index.md").exists():
+    sys.exit(f"위키 폴더를 찾지 못했습니다: {WIKI}")
+SKIP = {"index", "log", "용어사전"}  # 모든 페이지에 링크하는 허브라 그래프에서 뺀다
+
+LINK = re.compile(r"\[\[([^\]|#]*)(?:#([^\]|]*))?(?:\\?\|[^\]]*)?\]\]")
+
+
+def split_front(text):
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            return text[3:end], text[end + 4:].lstrip("\n")
+    return "", text
+
+
+def links(text):
+    """[[페이지]], [[페이지#제목|별칭]], 표 안의 [[페이지\\|별칭]] → 페이지 이름 목록"""
+    return [m.group(1).rstrip("\\").strip() for m in LINK.finditer(text)]
+
+
+def subject_label(key):  # "2-2_데이터_분석_입문" → "데이터 분석 입문"
+    return key.split("_", 1)[1].replace("_", " ")
+
+
+def build():
+    nodes, bodies = {}, {}
+    for path in sorted(WIKI.rglob("*.md")):
+        name = path.stem
+        if name in SKIP:
+            continue
+        front, body = split_front(path.read_text(encoding="utf-8"))
+        kind = path.parent.name  # concepts / courses / exams / questions
+        title = next((l[2:].strip() for l in body.splitlines() if l.startswith("# ")), name)
+        if kind == "courses":
+            m = re.search(r"^course:\s*(\S+)", front, re.M)
+            subjects = [m.group(1)] if m else [name.rsplit("_", 1)[0]]
+        else:
+            # concepts의 courses: ["[[index#2-2_자료구조|자료구조]]", ...]
+            line = re.search(r"^courses:(.*)$", front, re.M)
+            subjects = [s for _, s in LINK.findall(line.group(1))] if line else []
+        nodes[name] = {"id": name, "kind": kind, "title": title, "subjects": subjects}
+        bodies[name] = body
+
+    edges = set()
+    for name, body in bodies.items():
+        for t in links(body):
+            if t in nodes and t != name:
+                edges.add(tuple(sorted((name, t))))
+    degree = {n: 0 for n in nodes}
+    for a, b in edges:
+        degree[a] += 1
+        degree[b] += 1
+    for n in nodes.values():
+        n["degree"] = degree[n["id"]]
+        years = {s[0] for s in n["subjects"]}
+        n["year"] = "both" if len(years) > 1 else (years.pop() if years else "none")
+
+    gloss = (WIKI / "용어사전.md").read_text(encoding="utf-8")
+    sections = re.split(r"^## ", gloss, flags=re.M)
+    sec = {s.split("\n", 1)[0].strip(): s for s in sections}
+
+    def table_rows(text):
+        rows = []
+        for line in text.splitlines():
+            if line.startswith("|") and not re.match(r"^\|[-| ]+\|$", line):
+                cells = [c.strip() for c in re.split(r"(?<!\\)\|", line.strip())[1:-1]]
+                rows.append(cells)
+        return rows[1:]  # 머리글 제외
+
+    # 1. 같은 말, 다른 뜻
+    homonyms = []
+    part1 = next(v for k, v in sec.items() if k.startswith("1."))
+    for block in re.split(r"^### ", part1, flags=re.M)[1:]:
+        head, rest = block.split("\n", 1)
+        note = " ".join(l[1:].strip() for l in rest.splitlines() if l.startswith(">"))
+        senses = [
+            {"where": r[0], "meaning": r[1], "pages": [p for p in links(r[2]) if p in nodes]}
+            for r in table_rows(rest) if len(r) >= 3
+        ]
+        homonyms.append({"term": head.strip(), "note": note, "senses": senses})
+
+    # 2. 과목을 넘나드는 같은 원리
+    bridges = []
+    part2 = next(v for k, v in sec.items() if k.startswith("2."))
+    for r in table_rows(part2):
+        if len(r) >= 3:
+            bridges.append({"from": r[0], "to": r[1], "why": r[2],
+                            "fromPages": [p for p in links(r[0]) if p in nodes],
+                            "toPages": [p for p in links(r[1]) if p in nodes]})
+
+    # 3. 전체 용어 (워드 클라우드)
+    words = []
+    part3 = next(v for k, v in sec.items() if k.startswith("3."))
+    for r in table_rows(part3):
+        ls = links(r[0])
+        if ls and ls[0] in nodes:
+            words.append({"id": ls[0], "def": r[1], "courses": r[2] if len(r) > 2 else ""})
+
+    # 과목 연결: 두 과목이 함께 다루는 개념 수
+    subj_keys = sorted({s for n in nodes.values() for s in n["subjects"]})
+    shared = {}
+    for n in nodes.values():
+        if n["kind"] != "concepts":
+            continue
+        ss = sorted(set(n["subjects"]))
+        for i in range(len(ss)):
+            for j in range(i + 1, len(ss)):
+                shared.setdefault((ss[i], ss[j]), []).append(n["id"])
+    # 과목이 다른 페이지끼리 이어진 위키 링크 수
+    cross = {}
+    for a, b in edges:
+        for sa in set(nodes[a]["subjects"]):
+            for sb in set(nodes[b]["subjects"]):
+                if sa != sb:
+                    key = tuple(sorted((sa, sb)))
+                    cross[key] = cross.get(key, 0) + 1
+    subjects = [{"id": k, "label": subject_label(k), "semester": k.split("_")[0],
+                 "pages": sum(1 for n in nodes.values() if k in n["subjects"])} for k in subj_keys]
+    subject_links = [{"source": a, "target": b, "concepts": shared.get((a, b), []),
+                      "crossLinks": cross.get((a, b), 0)}
+                     for (a, b) in sorted(set(shared) | set(cross))]
+
+    data = {
+        "nodes": list(nodes.values()),
+        "edges": [{"source": a, "target": b} for a, b in sorted(edges)],
+        "bodies": bodies,
+        "homonyms": homonyms,
+        "bridges": bridges,
+        "words": words,
+        "subjects": subjects,
+        "subjectLinks": subject_links,
+    }
+
+    # 자체 점검
+    assert nodes and edges and homonyms and bridges and words, "용어사전 또는 위키 구조가 바뀜"
+    assert all(a in nodes and b in nodes for a, b in edges)
+    assert all(l["source"] in subj_keys and l["target"] in subj_keys for l in subject_links)
+    assert links("[[a\\|b]] [[c#d|e]] [[f]]") == ["a", "c", "f"]
+
+    out = ROOT / "public" / "data.json"
+    out.parent.mkdir(exist_ok=True)
+    out.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    print(f"페이지 {len(nodes)} · 링크 {len(edges)} · 동음이의어 {len(homonyms)} · "
+          f"과목 연결 {len(bridges)} · 용어 {len(words)} · 과목 {len(subjects)} → {out.name}")
+
+
+if __name__ == "__main__":
+    build()
