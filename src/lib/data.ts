@@ -6,6 +6,7 @@ export type WikiNode = {
   degree: number;
   year: '1' | '2' | 'both' | 'none';
   bodyIdx?: number;
+  embPos?: [number, number];
 };
 export type Sense = {where: string; meaning: string; pages: string[]};
 export type Homonym = {term: string; note: string; senses: Sense[]};
@@ -16,6 +17,7 @@ export type SubjectLink = {source: string; target: string; concepts: string[]; c
 export type WikiData = {
   nodes: WikiNode[];
   edges: {source: string; target: string}[];
+  embEdges?: {source: string; target: string; score: number}[];
   bodies?: Record<string, string>;
   homonyms: Homonym[];
   bridges: Bridge[];

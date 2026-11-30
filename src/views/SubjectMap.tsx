@@ -1,5 +1,4 @@
 import {memo, useEffect, useMemo, useRef, useState} from 'react';
-import {motion} from 'motion/react';
 import * as d3 from 'd3';
 import {Heading} from '@astryxdesign/core/Heading';
 import {Link} from '@astryxdesign/core/Link';
@@ -8,7 +7,7 @@ import {Text} from '@astryxdesign/core/Text';
 import {HStack} from '@astryxdesign/core/HStack';
 import {VStack} from '@astryxdesign/core/VStack';
 import {COLOR, type Bridge, type Subject, type Wiki} from '../lib/data';
-import {useSize, useZoom} from '../lib/useZoom';
+import {useSizeRef, useZoom} from '../lib/useZoom';
 import {findBest, type ViewProps} from './types';
 import {BridgeTable, PageLink} from './panels';
 
@@ -94,7 +93,6 @@ export function PairTable({wiki, rows, onPick}: {wiki: Wiki; rows: SLink[]; onPi
 const SubjectMap = memo(function SubjectMap({wiki, onOpen, onDetail, onStatus, subject, search, onSearchDone}: ViewProps) {
   const svgRef = useRef<SVGSVGElement>(null);
   const gRef = useRef<SVGGElement>(null);
-  const {w, h} = useSize(svgRef);
   const zoom = useZoom(svgRef, gRef);
   const [hover, setHover] = useState<{link?: SLink; subj?: string} | null>(null);
   // 검색으로 고른 것: 과목 하나, 또는 개념 하나를 다루는 과목들
@@ -108,8 +106,15 @@ const SubjectMap = memo(function SubjectMap({wiki, onOpen, onDetail, onStatus, s
   }), [wiki]);
   const sMap = useMemo(() => new Map(subs.map(s => [s.id, s])), [subs]);
   const width = useMemo(() => d3.scaleSqrt().domain([1, d3.max(links, l => l.weight)!]).range([1, 12]), [links]);
+  const fitPts = useMemo(() => subs.flatMap(s => [{x: s.x - 150, y: s.y}, {x: s.x + 150, y: s.y + 30}]), [subs]);
 
-  useEffect(() => { if (w) zoom.fit(subs.flatMap(s => [{x: s.x - 150, y: s.y}, {x: s.x + 150, y: s.y + 30}]), w, h, 20); }, [w, h, subs, zoom]);
+  const sizeRef = useSizeRef(svgRef, (w, h) => {
+    zoom.fit(fitPts, w, h, 20);
+  });
+  useEffect(() => {
+    const {w, h} = sizeRef.current;
+    if (w) zoom.fit(fitPts, w, h, 20);
+  }, [fitPts, zoom, sizeRef]);
 
   const arc = (l: SLink) => {
     const a = sMap.get(l.source)!, b = sMap.get(l.target)!;
@@ -141,6 +146,7 @@ const SubjectMap = memo(function SubjectMap({wiki, onOpen, onDetail, onStatus, s
   // 검색: 과목 이름이면 그 과목을, 개념 이름이면 그 개념을 다루는 과목들을 골라 그 영역을 확대한다
   useEffect(() => {
     if (!search) return;
+    const {w, h} = sizeRef.current;
     const sHit = findBest(subs, x => x.label, search.q);
     if (sHit) {
       setPicked({subj: sHit.id});
@@ -171,38 +177,36 @@ const SubjectMap = memo(function SubjectMap({wiki, onOpen, onDetail, onStatus, s
 
   return (
     <svg ref={svgRef} width="100%" height="100%" role="img" aria-label="과목 간 연결 지도"
+      style={{display: 'block', touchAction: 'none', userSelect: 'none', overscrollBehavior: 'contain'}}
       onClick={e => { if (e.target === svgRef.current) setPicked(null); }}>
       <g ref={gRef}>
-        {links.map((l, i) => {
+        {links.map(l => {
           const bridge = bridgeByPair.has(l.key), on = linkOn(l);
           return (
-            <motion.path key={l.key} d={arc(l)} fill="none"
+            <path key={l.key} d={arc(l)} fill="none"
               stroke={bridge ? COLOR.c3 : COLOR.edgeStrong} strokeWidth={width(l.weight)} strokeLinecap="round"
-              initial={{pathLength: 0, opacity: 0}}
-              animate={{pathLength: 1, opacity: anyFocus ? (on ? 0.95 : 0.06) : bridge ? 0.7 : 0.35}}
-              transition={{pathLength: {duration: 0.9, delay: i * 0.012, ease: 'easeOut'}, opacity: {duration: 0.25}}}
-              style={{cursor: 'pointer'}}
-              onMouseEnter={() => { setHover({link: l}); onStatus(`${wiki.subjectLabel(l.source)} ↔ ${wiki.subjectLabel(l.target)} · 공유 개념 ${l.concepts.length} · 교차 링크 ${l.crossLinks}${bridge ? ' · 용어사전 원리 연결 있음' : ''}`); }}
-              onMouseLeave={() => { setHover(null); onStatus(null); }}
+              style={{cursor: 'pointer', opacity: anyFocus ? (on ? 0.95 : 0.06) : bridge ? 0.7 : 0.35}}
+              onMouseEnter={() => { if (zoom.isZooming.current) return; setHover({link: l}); onStatus(`${wiki.subjectLabel(l.source)} ↔ ${wiki.subjectLabel(l.target)} · 공유 개념 ${l.concepts.length} · 교차 링크 ${l.crossLinks}${bridge ? ' · 용어사전 원리 연결 있음' : ''}`); }}
+              onMouseLeave={() => { if (zoom.isZooming.current) return; setHover(null); onStatus(null); }}
               onClick={() => pick(l)} />
           );
         })}
-        {subs.map((s, i) => {
+        {subs.map(s => {
           const c = Math.cos(s.ang), sn = Math.sin(s.ang);
+          const isHovered = hover?.subj === s.id;
           return (
-            <motion.g key={s.id} style={{cursor: 'pointer'}}
-              initial={{opacity: 0, x: 0, y: 0}} animate={{opacity: subjOn(s) ? 1 : 0.2, x: s.x, y: s.y}}
-              transition={{type: 'spring', stiffness: 120, damping: 16, delay: i * 0.03}}
-              onMouseEnter={() => { setHover({subj: s.id}); onStatus(`${s.label} (${s.semester}) · 위키 페이지 ${s.pages}개`); }}
-              onMouseLeave={() => { setHover(null); onStatus(null); }}
+            <g key={s.id} transform={`translate(${s.x},${s.y})`}
+              style={{cursor: 'pointer', opacity: subjOn(s) ? 1 : 0.2}}
+              onMouseEnter={() => { if (zoom.isZooming.current) return; setHover({subj: s.id}); onStatus(`${s.label} (${s.semester}) · 위키 페이지 ${s.pages}개`); }}
+              onMouseLeave={() => { if (zoom.isZooming.current) return; setHover(null); onStatus(null); }}
               onClick={() => showSubject(s)}>
-              <motion.circle r={s.r} whileHover={{scale: 1.25}} style={{fill: subjectColor(s), stroke: COLOR.surface, strokeWidth: 2}} />
+              <circle r={s.r * (isHovered ? 1.25 : 1)} style={{fill: subjectColor(s), stroke: COLOR.surface, strokeWidth: 2}} />
               <text fontSize={12} x={c * (s.r + 8)} y={sn * (s.r + 10) + 4}
                 textAnchor={c > 0.2 ? 'start' : c < -0.2 ? 'end' : 'middle'}
                 style={{fill: COLOR.text, paintOrder: 'stroke', stroke: COLOR.surface, strokeWidth: 3, pointerEvents: 'none'}}>
                 {s.label} ({s.semester})
               </text>
-            </motion.g>
+            </g>
           );
         })}
       </g>

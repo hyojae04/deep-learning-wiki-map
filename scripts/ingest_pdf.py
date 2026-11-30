@@ -581,6 +581,14 @@ def commit_wiki_page(
     np.save(idx_dir / "embeddings.npy", updated_emb)
     (idx_dir / "chunks.json").write_text(json.dumps(updated_chunks, ensure_ascii=False), encoding="utf-8")
 
+    # 새 노드의 실제 임베딩 2D 좌표(embPos)도 함께 갱신
+    try:
+        from project_embeddings import attach_embedding_layout
+        attach_embedding_layout(updated_data, updated_chunks, updated_emb)
+        (ROOT / "public" / "data.json").write_text(json.dumps(updated_data, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
     summary = {
         "node": node,
         "linkedIds": sorted(linked_targets),

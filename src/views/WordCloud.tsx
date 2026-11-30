@@ -88,6 +88,7 @@ const WordCloud = memo(function WordCloud({wiki, onOpen, onDetail, onStatus, sub
 
   return (
     <svg ref={svgRef} width="100%" height="100%" role="img" aria-label="용어 사전 워드 클라우드"
+      style={{display: 'block', touchAction: 'none', userSelect: 'none', overscrollBehavior: 'contain'}}
       onClick={e => { if (e.target === svgRef.current) setPicked(null); }}>
       <g ref={gRef}>
         <g transform={`translate(${w / 2},${h / 2})`}>
@@ -104,8 +105,8 @@ const WordCloud = memo(function WordCloud({wiki, onOpen, onDetail, onStatus, sub
                   opacity: dim ? 0.15 : 1,
                   transition: 'opacity .2s, transform .15s ease',
                 }}
-                onMouseEnter={() => { setHover(d.id); onStatus(`${d.text}: ${plain(d.def)}`); }}
-                onMouseLeave={() => { setHover(null); onStatus(null); }}
+                onMouseEnter={() => { if (zoom.isZooming.current) return; setHover(d.id); onStatus(`${d.text}: ${plain(d.def)}`); }}
+                onMouseLeave={() => { if (zoom.isZooming.current) return; setHover(null); onStatus(null); }}
                 onClick={() => open(d)}>
                 {d.text}
               </text>

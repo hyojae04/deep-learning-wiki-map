@@ -1,22 +1,23 @@
 import {memo, useEffect, useMemo, useRef, useState} from 'react';
-import {motion} from 'motion/react';
 import * as d3 from 'd3';
 import {COLOR, YEAR_COLOR, type Wiki, type WikiNode} from '../lib/data';
-import {useSize, useZoom} from '../lib/useZoom';
+import {useSizeRef, useZoom} from '../lib/useZoom';
 import {findBest, type ViewProps} from './types';
 
+export type WikiLayoutMode = 'embedding' | 'subject';
+
 type N = WikiNode & d3.SimulationNodeDatum;
-type E = {source: N; target: N};
+type E = {source: N; target: N; score?: number};
 type Cluster = {id: string; label: string; hull: [number, number][] | null; pts: [number, number][]; cx: number; top: number};
 type WikiLayout = {nodes: N[]; edges: E[]; nbr: Map<string, Set<string>>; top: Set<string>; clusters: Cluster[]};
 
 const radius = (d: WikiNode) => (d.kind === 'concepts' ? 4 : 2.5) + Math.sqrt(d.degree) * 1.4;
 
-// 탭 전환 시 300틱 힘 시뮬레이션을 다시 돌리지 않도록 Wiki 인스턴스 단위로 배치 결과를 캐싱한다
-const layoutCache = new WeakMap<Wiki, WikiLayout>();
+const subjectLayoutCache = new WeakMap<Wiki, WikiLayout>();
+const embeddingLayoutCache = new WeakMap<Wiki, WikiLayout>();
 
-function computeWikiLayout(wiki: Wiki): WikiLayout {
-  const cached = layoutCache.get(wiki);
+function computeSubjectLayout(wiki: Wiki): WikiLayout {
+  const cached = subjectLayoutCache.get(wiki);
   if (cached) return cached;
 
   const R = 520;
@@ -43,7 +44,6 @@ function computeWikiLayout(wiki: Wiki): WikiLayout {
   const nbr = new Map(nodes.map(n => [n.id, new Set<string>()]));
   edges.forEach(e => { nbr.get(e.source.id)!.add(e.target.id); nbr.get(e.target.id)!.add(e.source.id); });
   const top = new Set(nodes.filter(n => n.kind === 'concepts').sort((a, b) => b.degree - a.degree).slice(0, 25).map(n => n.id));
-  // 군집 영역: 한 과목에만 속한 노드들을 감싸는 볼록 껍질
   const clusters: Cluster[] = wiki.subjects.map(s => {
     const pts = nodes.filter(n => n.subjects.length === 1 && n.subjects[0] === s.id).map(n => [n.x!, n.y!] as [number, number]);
     const hull = pts.length >= 3 ? d3.polygonHull(pts) : null;
@@ -53,28 +53,93 @@ function computeWikiLayout(wiki: Wiki): WikiLayout {
   });
 
   const result = {nodes, edges, nbr, top, clusters};
-  layoutCache.set(wiki, result);
+  subjectLayoutCache.set(wiki, result);
   return result;
 }
 
-const WikiGraph = memo(function WikiGraph({wiki, onOpen, onStatus, subject, focusId, search, onSearchDone}: ViewProps) {
+/** 실제 384차원 multilingual-e5-small 임베딩의 2D 코사인 t-SNE 좌표로 배치한다 */
+function computeEmbeddingLayout(wiki: Wiki): WikiLayout {
+  const cached = embeddingLayoutCache.get(wiki);
+  if (cached) return cached;
+
+  const hasEmb = wiki.nodes.some(n => Array.isArray(n.embPos));
+  if (!hasEmb) return computeSubjectLayout(wiki);
+
+  const nodes: N[] = wiki.nodes.map(d => ({
+    ...d,
+    x: d.embPos?.[0] ?? 0,
+    y: d.embPos?.[1] ?? 0,
+  }));
+  const byId = new Map(nodes.map(n => [n.id, n]));
+
+  // 실제 임베딩 좌표를 유지하면서 원끼리 겹침만 살짝 풀어 준다
+  d3.forceSimulation(nodes)
+    .force('x', d3.forceX<N>(d => d.embPos?.[0] ?? 0).strength(0.85))
+    .force('y', d3.forceY<N>(d => d.embPos?.[1] ?? 0).strength(0.85))
+    .force('collide', d3.forceCollide<N>(d => radius(d) + 2.5).iterations(2))
+    .stop().tick(24);
+
+  const rawEdges = wiki.embEdges?.length ? wiki.embEdges : wiki.edges;
+  const edges: E[] = [];
+  for (const e of rawEdges) {
+    const s = byId.get(e.source);
+    const t = byId.get(e.target);
+    if (s && t) edges.push({source: s, target: t, score: 'score' in e ? e.score : undefined});
+  }
+
+  const nbr = new Map(nodes.map(n => [n.id, new Set<string>()]));
+  edges.forEach(e => { nbr.get(e.source.id)!.add(e.target.id); nbr.get(e.target.id)!.add(e.source.id); });
+  const top = new Set(nodes.filter(n => n.kind === 'concepts').sort((a, b) => b.degree - a.degree).slice(0, 28).map(n => n.id));
+
+  const result = {nodes, edges, nbr, top, clusters: []};
+  embeddingLayoutCache.set(wiki, result);
+  return result;
+}
+
+const WikiGraph = memo(function WikiGraph({
+  wiki,
+  onOpen,
+  onStatus,
+  subject,
+  focusId,
+  search,
+  onSearchDone,
+  layoutMode = 'embedding',
+}: ViewProps & {layoutMode?: WikiLayoutMode}) {
   const svgRef = useRef<SVGSVGElement>(null);
   const gRef = useRef<SVGGElement>(null);
-  const {w, h} = useSize(svgRef);
   const zoom = useZoom(svgRef, gRef);
   const [hover, setHover] = useState<string | null>(null);
 
-  const {nodes, edges, nbr, top, clusters} = useMemo(() => computeWikiLayout(wiki), [wiki]);
+  const {nodes, edges, nbr, top, clusters} = useMemo(
+    () => (layoutMode === 'embedding' ? computeEmbeddingLayout(wiki) : computeSubjectLayout(wiki)),
+    [wiki, layoutMode],
+  );
 
-  useEffect(() => { if (w) zoom.fit(nodes as {x: number; y: number}[], w, h); }, [w, h, nodes, zoom]);
+  const fittedForRef = useRef<N[] | null>(null);
+  const sizeRef = useSizeRef(svgRef, (w, h) => {
+    if (fittedForRef.current !== nodes) {
+      fittedForRef.current = nodes;
+      zoom.fit(nodes as {x: number; y: number}[], w, h);
+    }
+  });
   useEffect(() => {
+    const {w, h} = sizeRef.current;
+    if (w && fittedForRef.current !== nodes) {
+      fittedForRef.current = nodes;
+      zoom.fit(nodes as {x: number; y: number}[], w, h);
+    }
+  }, [nodes, zoom, sizeRef]);
+  useEffect(() => {
+    const {w, h} = sizeRef.current;
     const d = nodes.find(n => n.id === focusId);
     if (d && w) zoom.to(d.x!, d.y!, 1.8, w, h);
-  }, [focusId, w, h, nodes, zoom]);
+  }, [focusId, nodes, zoom, sizeRef]);
 
   // 검색: 페이지 제목에서 찾아 그 노드를 고르고(본문 열기) 확대한다. 없으면 과목 이름으로 찾아 그 군집을 확대한다.
   useEffect(() => {
     if (!search) return;
+    const {w, h} = sizeRef.current;
     const hit = findBest(nodes, n => n.title, search.q);
     if (hit) { onOpen(hit.id); zoom.to(hit.x!, hit.y!, 1.8, w, h); onSearchDone(true); return; }
     const c = findBest(clusters, c => c.label, search.q);
@@ -91,41 +156,43 @@ const WikiGraph = memo(function WikiGraph({wiki, onOpen, onStatus, subject, focu
   const edgeOn = (e: E) => !!active && (e.source.id === active || e.target.id === active);
 
   return (
-    <svg ref={svgRef} width="100%" height="100%" role="img" aria-label="위키 전체 연결 그래프">
+    <svg ref={svgRef} width="100%" height="100%" role="img"
+      aria-label={layoutMode === 'embedding' ? '실제 임베딩 공간 그래프' : '위키 전체 과목 군집 그래프'}
+      style={{display: 'block', touchAction: 'none', userSelect: 'none', overscrollBehavior: 'contain'}}>
       <g ref={gRef}>
-        {/* 과목 군집 영역: 굵은 둥근 테두리로 껍질을 넓혀 노드를 여유 있게 감싼다 */}
-        <g>
-          {clusters.map(c => {
-            const on = subject ? c.id === subject : !active || !!activeSubjects?.includes(c.id);
-            return (
-              <g key={c.id} style={{opacity: on ? 1 : 0.25, transition: 'opacity .25s'}}>
-                {c.hull ? (
-                  <path d={`M${c.hull.join('L')}Z`}
-                    style={{fill: 'var(--color-background-muted)', stroke: 'var(--color-background-muted)', strokeWidth: 44, strokeLinejoin: 'round', opacity: 0.55}} />
-                ) : c.pts.map((p, j) => (
-                  <circle key={j} cx={p[0]} cy={p[1]} r={24} style={{fill: 'var(--color-background-muted)', opacity: 0.55}} />
-                ))}
-                <text x={c.cx} y={c.top - 30} textAnchor="middle" fontSize={15} fontWeight={700}
-                  style={{fill: COLOR.textMuted, paintOrder: 'stroke', stroke: COLOR.surface, strokeWidth: 4, pointerEvents: 'none'}}>
-                  {c.label}
-                </text>
-              </g>
-            );
-          })}
-        </g>
-        <g>
+        {/* 과목 군집 영역: 과목 군집 배치 모드에서만 표시 */}
+        {clusters.length > 0 && (
+          <g>
+            {clusters.map(c => {
+              const on = subject ? c.id === subject : !active || !!activeSubjects?.includes(c.id);
+              return (
+                <g key={c.id} style={{opacity: on ? 1 : 0.25}}>
+                  {c.hull ? (
+                    <path d={`M${c.hull.join('L')}Z`}
+                      style={{fill: 'var(--color-background-muted)', stroke: 'var(--color-background-muted)', strokeWidth: 44, strokeLinejoin: 'round', opacity: 0.55}} />
+                  ) : c.pts.map((p, j) => (
+                    <circle key={j} cx={p[0]} cy={p[1]} r={24} style={{fill: 'var(--color-background-muted)', opacity: 0.55}} />
+                  ))}
+                  <text x={c.cx} y={c.top - 30} textAnchor="middle" fontSize={15} fontWeight={700}
+                    style={{fill: COLOR.textMuted, paintOrder: 'stroke', stroke: COLOR.surface, strokeWidth: 4, pointerEvents: 'none'}}>
+                    {c.label}
+                  </text>
+                </g>
+              );
+            })}
+          </g>
+        )}
+        <g style={{pointerEvents: 'none'}}>
           {edges.map((e, i) => (
             <line key={i} x1={e.source.x} y1={e.source.y} x2={e.target.x} y2={e.target.y}
-              style={{stroke: COLOR.edge, opacity: active ? (edgeOn(e) ? 0 : 0.06) : 0.55, transition: 'opacity .2s'}} />
+              style={{stroke: COLOR.edge, opacity: active ? (edgeOn(e) ? 0 : 0.06) : (layoutMode === 'embedding' ? 0.35 : 0.55)}} />
           ))}
         </g>
-        {/* 고른 노드에 이어진 선은 위에 다시 그려 흐르는 점선으로 보여 준다 */}
-        <g>
+        {/* 고른 노드에 이어진 선은 위에 진한 점선으로 강조한다 (JS 60fps 애니메이션 제거로 깜빡임 방지) */}
+        <g style={{pointerEvents: 'none'}}>
           {active && edges.filter(edgeOn).map((e, i) => (
-            <motion.line key={active + i} x1={e.source.x} y1={e.source.y} x2={e.target.x} y2={e.target.y}
-              stroke={COLOR.edgeStrong} strokeWidth={1.6} strokeDasharray="6 4"
-              initial={{opacity: 0}} animate={{opacity: 1, strokeDashoffset: [0, -20]}}
-              transition={{opacity: {duration: 0.15}, strokeDashoffset: {duration: 1, repeat: Infinity, ease: 'linear'}}} />
+            <line key={i} x1={e.source.x} y1={e.source.y} x2={e.target.x} y2={e.target.y}
+              stroke={COLOR.edgeStrong} strokeWidth={1.6} strokeDasharray="6 4" />
           ))}
         </g>
         <g>
@@ -133,20 +200,24 @@ const WikiGraph = memo(function WikiGraph({wiki, onOpen, onStatus, subject, focu
             const color = YEAR_COLOR[d.year];
             const on = lit(d);
             const isActive = d.id === active;
-            const r = radius(d) * (isActive ? 1.5 : 1);
+            const r = radius(d) * (isActive ? 1.45 : 1);
             const showLabel = top.has(d.id) || (!!active && isOn(d.id));
             return (
               <g key={d.id} transform={`translate(${d.x},${d.y})`}
-                style={{opacity: on ? 1 : 0.1, transition: 'opacity .2s', cursor: 'pointer'}}
-                onMouseEnter={() => { setHover(d.id); onStatus(`${d.title} · ${d.subjects.map(wiki.subjectLabel).join(', ') || '과목 없음'} · 연결 ${d.degree}개`); }}
-                onMouseLeave={() => { setHover(null); onStatus(null); }}
+                style={{opacity: on ? 1 : 0.1, cursor: 'pointer'}}
+                onMouseEnter={() => {
+                  if (zoom.isZooming.current) return;
+                  setHover(d.id);
+                  const modeHint = layoutMode === 'embedding' ? `임베딩 이웃 ${nbr.get(d.id)?.size ?? 0}개` : `링크 ${d.degree}개`;
+                  onStatus(`${d.title} · ${d.subjects.map(wiki.subjectLabel).join(', ') || '과목 없음'} · ${modeHint}`);
+                }}
+                onMouseLeave={() => { if (zoom.isZooming.current) return; setHover(null); onStatus(null); }}
                 onClick={() => onOpen(d.id)}>
                 <circle r={r}
                   style={{
                     fill: d.kind === 'courses' ? COLOR.surface : color,
                     stroke: d.kind === 'courses' ? color : COLOR.surface,
                     strokeWidth: isActive ? 2.5 : d.kind === 'courses' ? 2 : 1.5,
-                    transition: 'r .15s ease, stroke-width .15s ease',
                   }} />
                 {showLabel && (
                   <text x={radius(d) + 3} y={4} fontSize={11}
