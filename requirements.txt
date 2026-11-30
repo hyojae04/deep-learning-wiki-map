@@ -1,0 +1,7 @@
+sentence-transformers==6.3.0
+torch==2.15.0
+numpy==2.5.5
+fastapi==0.165.0
+uvicorn[standard]==0.55.0
+openai==3.60.0
+python-dotenv==1.2.4
