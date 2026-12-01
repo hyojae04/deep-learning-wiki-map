@@ -47,17 +47,26 @@ def compute_page_embeddings(
 
 def project_2d(page_vecs: np.ndarray, scale: float = 620.0) -> np.ndarray:
     """384차원 정규화 벡터를 코사인 거리 기반 t-SNE(초기화 PCA)로 2D 좌표로 투영한다."""
+    return _project_nd(page_vecs, n_components=2, scale=scale)
+
+
+def project_3d(page_vecs: np.ndarray, scale: float = 420.0) -> np.ndarray:
+    """384차원 정규화 벡터를 코사인 거리 기반 t-SNE(초기화 PCA)로 3D 좌표로 투영한다."""
+    return _project_nd(page_vecs, n_components=3, scale=scale)
+
+
+def _project_nd(page_vecs: np.ndarray, n_components: int, scale: float) -> np.ndarray:
     n = len(page_vecs)
     if n == 0:
-        return np.empty((0, 2), dtype=np.float32)
+        return np.empty((0, n_components), dtype=np.float32)
     if n < 5:
-        coords = page_vecs[:, :2]
+        coords = page_vecs[:, :n_components]
     else:
         try:
             from sklearn.manifold import TSNE
             perp = min(25, max(5, (n - 1) // 3))
             coords = TSNE(
-                n_components=2,
+                n_components=n_components,
                 metric="cosine",
                 perplexity=perp,
                 init="pca",
@@ -67,7 +76,7 @@ def project_2d(page_vecs: np.ndarray, scale: float = 620.0) -> np.ndarray:
         except Exception:
             centered = page_vecs - page_vecs.mean(axis=0, keepdims=True)
             _, _, vt = np.linalg.svd(centered, full_matrices=False)
-            coords = centered @ vt[:2].T
+            coords = centered @ vt[:n_components].T
 
     coords = coords - coords.mean(axis=0, keepdims=True)
     max_abs = float(np.max(np.abs(coords))) or 1.0
@@ -76,7 +85,7 @@ def project_2d(page_vecs: np.ndarray, scale: float = 620.0) -> np.ndarray:
 
 
 def attach_embedding_layout(data: dict, chunks: list[dict], emb: np.ndarray) -> dict:
-    """data['nodes']에 실제 임베딩 2D 좌표(embPos)와 임베딩 최근접 이웃(embEdges)을 추가한다."""
+    """data['nodes']에 실제 임베딩 2D/3D 좌표(embPos, embPos3d)와 임베딩 최근접 이웃(embEdges)을 추가한다."""
     nodes = data["nodes"]
     data.pop("hierarchy", None)
     for n in nodes:
@@ -88,13 +97,16 @@ def attach_embedding_layout(data: dict, chunks: list[dict], emb: np.ndarray) -> 
         return data
 
     coords = project_2d(page_vecs)
+    coords3d = project_3d(page_vecs)
     sim = page_vecs @ page_vecs.T
     np.fill_diagonal(sim, -1.0)
 
     emb_edge_set: dict[tuple[str, str], float] = {}
     for pos, node_idx in enumerate(node_indices):
         x, y = coords[pos]
+        x3, y3, z3 = coords3d[pos]
         nodes[node_idx]["embPos"] = [round(float(x), 1), round(float(y), 1)]
+        nodes[node_idx]["embPos3d"] = [round(float(x3), 1), round(float(y3), 1), round(float(z3), 1)]
         src_id = nodes[node_idx]["id"]
         top_nbrs = np.argsort(-sim[pos])[:2]
         for nbr_pos in top_nbrs:

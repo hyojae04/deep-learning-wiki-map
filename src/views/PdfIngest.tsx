@@ -11,6 +11,7 @@ import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {VStack} from '@astryxdesign/core/VStack';
 import type {Wiki, WikiNode} from '../lib/data';
+import {apiAuthHeaders} from '../lib/apiKey';
 import {WikiMarkdown} from './panels';
 
 type RelatedItem = {id: string; title: string; score: number; via: string};
@@ -72,7 +73,7 @@ export default function PdfIngestPanel({
 
         const r = await fetch(`/api/ingest/pdf?${params.toString()}`, {
           method: 'POST',
-          headers: {'Content-Type': 'application/pdf'},
+          headers: {'Content-Type': 'application/pdf', ...apiAuthHeaders()},
           body: f,
         });
         const payload = await r.json();

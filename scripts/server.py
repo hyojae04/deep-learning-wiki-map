@@ -6,9 +6,13 @@ POST /api/ask/stream  {"question": "..."}  (SSE 스트리밍: 근거 즉시 전�
 """
 import asyncio
 from functools import lru_cache
+import hashlib
 import json
 import os
 from pathlib import Path
+import platform
+import shutil
+import subprocess
 import sys
 from typing import Any
 
@@ -26,11 +30,16 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from ingest_pdf import (  # noqa: E402
+    DEFAULT_WIKI_DIR,
     commit_wiki_page,
+    delete_wiki_page,
     extract_pdf_text,
     find_related_concepts,
     generate_query_wiki_markdown_async,
     generate_wiki_markdown_async,
+    get_active_wiki_dir,
+    set_active_wiki_dir,
+    supports_temperature,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -73,21 +82,33 @@ SYSTEM = """너는 컴퓨터공학 학습 도우미다. 아래 [근거]에 있�
 **분야별 뜻**: (해당할 때만)
 **연결된 곳**: (해당할 때만)"""
 
-_openai_client: Any = None
-_openai_key_loaded: str | None = None
+_openai_clients: dict[str, Any] = {}
 
 
-def get_openai_client():
-    """HTTP 커넥션 풀을 재사용하기 위해 AsyncOpenAI 클라이언트를 싱글턴으로 관리한다."""
-    global _openai_client, _openai_key_loaded
-    key = os.getenv("OPENAI_API_KEY")
+def get_openai_client(api_key_override: str | None = None):
+    """요청 헤더의 개인 API 키를 우선 사용하고, 없으면 .env의 OPENAI_API_KEY를 사용한다.
+    HTTP 커넥션 풀 재사용을 위해 키 해시별로 AsyncOpenAI 클라이언트를 캐싱한다."""
+    key = (api_key_override or "").strip() or (os.getenv("OPENAI_API_KEY") or "").strip()
     if not key:
         return None
-    if _openai_client is None or _openai_key_loaded != key:
+    cache_key = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    client = _openai_clients.get(cache_key)
+    if client is None:
         from openai import AsyncOpenAI
-        _openai_client = AsyncOpenAI(api_key=key)
-        _openai_key_loaded = key
-    return _openai_client
+        if len(_openai_clients) >= 8:
+            _openai_clients.pop(next(iter(_openai_clients)))
+        client = AsyncOpenAI(api_key=key)
+        _openai_clients[cache_key] = client
+    return client
+
+
+def resolve_llm_config(request: Request) -> tuple[Any, str]:
+    """요청 헤더(X-OpenAI-API-Key, X-OpenAI-Model)에서 개인 API 키/모델을 읽어 클라이언트와 모델명을 반환한다."""
+    user_key = request.headers.get("x-openai-api-key", "").strip()
+    user_model = request.headers.get("x-openai-model", "").strip()
+    client = get_openai_client(user_key or None)
+    model_name = user_model or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+    return client, model_name
 
 
 @lru_cache(maxsize=256)
@@ -202,27 +223,28 @@ def health():
 
 
 @app.post("/api/ask")
-async def ask(req: Ask):
+async def ask(req: Ask, request: Request):
     sources, context = await asyncio.to_thread(retrieve, req.question)
-    client = get_openai_client()
+    client, model_name = resolve_llm_config(request)
     if client is None:
         return {
             "answer": None,
-            "note": ".env에 OPENAI_API_KEY가 없어 근거 검색 결과만 보여 줍니다.",
+            "note": "API 키가 없어 근거 검색 결과만 보여 줍니다. 사이드바의 'API 키 설정'에서 개인 키를 입력하거나 .env에 설정하세요.",
             "sources": sources,
             "missingInWiki": is_missing_in_wiki(req.question, sources, None),
         }
 
-    model_name = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
     try:
-        res = await client.chat.completions.create(
-            model=model_name,
-            temperature=0.2,
-            messages=[
+        ask_kwargs: dict[str, Any] = {
+            "model": model_name,
+            "messages": [
                 {"role": "system", "content": SYSTEM},
                 {"role": "user", "content": f"[근거]\n{context}\n\n[질문] {req.question}"},
             ],
-        )
+        }
+        if supports_temperature(model_name):
+            ask_kwargs["temperature"] = 0.2
+        res = await client.chat.completions.create(**ask_kwargs)
         answer = res.choices[0].message.content
     except Exception as e:  # 모델 이름 오류·한도 초과 등은 화면에 그대로 알린다
         return {
@@ -240,30 +262,31 @@ async def ask(req: Ask):
 
 
 @app.post("/api/ask/stream")
-async def ask_stream(req: Ask):
+async def ask_stream(req: Ask, request: Request):
     sources, context = await asyncio.to_thread(retrieve, req.question)
-    client = get_openai_client()
-    model_name = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+    client, model_name = resolve_llm_config(request)
 
     async def gen():
         yield sse_event("sources", {"sources": sources, "model": model_name if client else None})
         if client is None:
             yield sse_event("done", {
-                "note": ".env에 OPENAI_API_KEY가 없어 근거 검색 결과만 보여 줍니다.",
+                "note": "API 키가 없어 근거 검색 결과만 보여 줍니다. 사이드바의 'API 키 설정'에서 개인 키를 입력하거나 .env에 설정하세요.",
                 "missingInWiki": is_missing_in_wiki(req.question, sources, None),
             })
             return
         full_answer = ""
         try:
-            stream = await client.chat.completions.create(
-                model=model_name,
-                temperature=0.2,
-                stream=True,
-                messages=[
+            stream_kwargs: dict[str, Any] = {
+                "model": model_name,
+                "stream": True,
+                "messages": [
                     {"role": "system", "content": SYSTEM},
                     {"role": "user", "content": f"[근거]\n{context}\n\n[질문] {req.question}"},
                 ],
-            )
+            }
+            if supports_temperature(model_name):
+                stream_kwargs["temperature"] = 0.2
+            stream = await client.chat.completions.create(**stream_kwargs)
             async for chunk in stream:
                 delta = chunk.choices[0].delta.content if chunk.choices else None
                 if delta:
@@ -332,8 +355,9 @@ async def ingest_pdf(
             find_related_concepts, pdf_text, title_hint, model, emb, chunks, data
         )
         subjects = [subject] if subject else inferred_subjects
+        client, model_name = resolve_llm_config(request)
         md, used_llm, note = await generate_wiki_markdown_async(
-            title_hint, filename, pdf_text, related, get_openai_client()
+            title_hint, filename, pdf_text, related, client, model_name
         )
         resolved_title = next((l[2:].strip() for l in md.splitlines() if l.startswith("# ")), title_hint)
         page_id = title.strip() or resolved_title
@@ -366,7 +390,7 @@ async def ingest_pdf(
 
 
 @app.post("/api/ingest/query")
-async def ingest_query(req: IngestQuery):
+async def ingest_query(req: IngestQuery, request: Request):
     if req.kind not in ("concepts", "courses"):
         raise HTTPException(status_code=400, detail="kind는 'concepts' 또는 'courses'만 허용됩니다.")
 
@@ -379,8 +403,9 @@ async def ingest_query(req: IngestQuery):
             find_related_concepts, question, title_hint, model, emb, chunks, data
         )
         subjects = [req.subject] if req.subject else inferred_subjects
+        client, model_name = resolve_llm_config(request)
         md, used_llm, note = await generate_query_wiki_markdown_async(
-            question, title_hint, related, get_openai_client()
+            question, title_hint, related, client, model_name
         )
         resolved_title = next((l[2:].strip() for l in md.splitlines() if l.startswith("# ")), title_hint)
         page_id = req.title.strip() or resolved_title
@@ -408,6 +433,157 @@ async def ingest_query(req: IngestQuery):
         "related": [{k: r[k] for k in ("id", "title", "score", "via")} for r in related[:6]],
         "usedLlm": used_llm,
         "note": note,
+    }
+
+
+class DeleteWikiReq(BaseModel):
+    id: str = Field(..., min_length=1, max_length=200)
+
+
+@app.post("/api/wiki/delete")
+async def delete_wiki_endpoint(req: DeleteWikiReq):
+    page_id = req.id.strip()
+    async with _ingest_lock:
+        try:
+            new_data, new_emb, new_chunks, summary = await asyncio.to_thread(
+                delete_wiki_page,
+                page_id=page_id,
+                data=data,
+                chunks=chunks,
+                emb=emb,
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"문서 삭제 실패: {e}")
+        _rebuild_graph_index(new_data, new_chunks, new_emb)
+
+    return summary
+
+
+class WorkspaceSelectReq(BaseModel):
+    wikiDir: str = Field(..., min_length=1, max_length=500)
+
+
+def _workspace_status(wiki_dir: Path) -> dict:
+    exists = wiki_dir.is_dir()
+    md_count = sum(1 for p in wiki_dir.rglob("*.md") if p.stem not in {"index", "log", "용어사전"}) if exists else 0
+    return {
+        "wikiDir": str(wiki_dir),
+        "defaultDir": str(DEFAULT_WIKI_DIR),
+        "exists": exists,
+        "mdCount": md_count,
+    }
+
+
+@app.get("/api/workspace")
+async def get_workspace():
+    return await asyncio.to_thread(_workspace_status, get_active_wiki_dir())
+
+
+@app.post("/api/workspace/pick")
+async def pick_workspace_folder():
+    """사용자 OS(macOS / Windows / Linux)에 맞는 네이티브 폴더 선택 창을 연다."""
+    system = platform.system()
+
+    def _pick() -> str | None:
+        if system == "Darwin":
+            script = 'POSIX path of (choose folder with prompt "관리할 위키 마크다운 폴더를 선택하세요")'
+            proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+            if proc.returncode == 0:
+                return proc.stdout.strip().rstrip("/") or None
+            return None
+
+        if system == "Windows":
+            ps = (
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                "$f = New-Object System.Windows.Forms.FolderBrowserDialog; "
+                "$f.Description = '관리할 위키 마크다운 폴더를 선택하세요'; "
+                "if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $f.SelectedPath }"
+            )
+            proc = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True)
+            if proc.returncode == 0:
+                return proc.stdout.strip() or None
+            return None
+
+        # Linux: zenity → kdialog → tkinter 순서로 시도
+        if shutil.which("zenity"):
+            proc = subprocess.run(
+                ["zenity", "--file-selection", "--directory", "--title=관리할 위키 마크다운 폴더를 선택하세요"],
+                capture_output=True, text=True,
+            )
+            if proc.returncode == 0:
+                return proc.stdout.strip() or None
+            return None
+        if shutil.which("kdialog"):
+            proc = subprocess.run(
+                ["kdialog", "--getexistingdirectory", str(Path.home())],
+                capture_output=True, text=True,
+            )
+            if proc.returncode == 0:
+                return proc.stdout.strip() or None
+            return None
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+            root = tk.Tk()
+            root.withdraw()
+            chosen = filedialog.askdirectory(title="관리할 위키 마크다운 폴더를 선택하세요")
+            root.destroy()
+            return chosen.strip() or None
+        except Exception:
+            return None
+
+    picked = await asyncio.to_thread(_pick)
+    if not picked:
+        return {"cancelled": True}
+    return {"cancelled": False, **_workspace_status(Path(picked))}
+
+
+def _rebuild_workspace_pipeline(wiki_dir: Path) -> tuple[dict, list[dict], np.ndarray]:
+    """선택된 위키 폴더로부터 data.json + bodies + RAG 색인 + 2D/3D 임베딩을 일괄 갱신한다."""
+    py = sys.executable
+    for script_name, extra in (
+        ("build_data.py", [str(wiki_dir)]),
+        ("build_index.py", [str(wiki_dir)]),
+        ("project_embeddings.py", []),
+    ):
+        proc = subprocess.run(
+            [py, str(SCRIPT_DIR / script_name), *extra],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(f"{script_name} 실행 실패: {err[-400:]}")
+
+    new_data = json.loads((ROOT / "public/data.json").read_text(encoding="utf-8"))
+    new_chunks = json.loads((ROOT / "index/chunks.json").read_text(encoding="utf-8"))
+    new_emb = np.ascontiguousarray(np.load(ROOT / "index/embeddings.npy"), dtype=np.float32)
+    return new_data, new_chunks, new_emb
+
+
+@app.post("/api/workspace/select")
+async def select_workspace(req: WorkspaceSelectReq):
+    target = Path(req.wikiDir).expanduser().resolve()
+    if not target.exists() or not target.is_dir():
+        raise HTTPException(status_code=400, detail=f"폴더를 찾을 수 없습니다: {target}")
+
+    async with _ingest_lock:
+        try:
+            saved = set_active_wiki_dir(str(target))
+            new_data, new_chunks, new_emb = await asyncio.to_thread(_rebuild_workspace_pipeline, saved)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+        _rebuild_graph_index(new_data, new_chunks, new_emb)
+
+    status = await asyncio.to_thread(_workspace_status, target)
+    return {
+        **status,
+        "nodes": len(new_data["nodes"]),
+        "edges": len(new_data["edges"]),
+        "chunks": len(new_chunks),
     }
 
 

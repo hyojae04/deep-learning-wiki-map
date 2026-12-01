@@ -14,6 +14,7 @@ import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {VStack} from '@astryxdesign/core/VStack';
 import type {Wiki, WikiNode} from '../lib/data';
+import {apiAuthHeaders} from '../lib/apiKey';
 import {WikiMarkdown} from './panels';
 
 type Source = {id: string; title: string; page: string; section: string; score: number; via: string; text: string};
@@ -156,7 +157,7 @@ const AskBar = memo(function AskBar({
     try {
       const r = await fetch('/api/ingest/query', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: {'Content-Type': 'application/json', ...apiAuthHeaders()},
         body: JSON.stringify({
           question: pendingQuery,
           title: customTitle.trim(),
@@ -188,13 +189,13 @@ const AskBar = memo(function AskBar({
     try {
       const r = await fetch('/api/ask/stream', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: {'Content-Type': 'application/json', ...apiAuthHeaders()},
         body: JSON.stringify({question: q}),
       });
       if (r.status === 404) {
         const fallback = await fetch('/api/ask', {
           method: 'POST',
-          headers: {'Content-Type': 'application/json'},
+          headers: {'Content-Type': 'application/json', ...apiAuthHeaders()},
           body: JSON.stringify({question: q}),
         });
         if (!fallback.ok) throw new Error(`서버 응답 ${fallback.status}`);

@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 from typing import Any
 
 from dotenv import load_dotenv
@@ -22,13 +23,32 @@ from sentence_transformers import SentenceTransformer
 import torch
 
 ROOT = Path(__file__).resolve().parent.parent
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from workspace_util import (  # noqa: E402
+    WORKSPACE_CONFIG,
+    get_active_wiki_dir,
+    get_default_wiki_dir,
+    set_active_wiki_dir,
+)
+
 load_dotenv(ROOT / ".env")
+
+DEFAULT_WIKI_DIR = get_default_wiki_dir()
 
 MODEL_NAME = "intfloat/multilingual-e5-small"
 MAX_CHARS = 900
 OVERLAP_CHARS = 150
 LINK_RE = re.compile(r"\[\[([^\]|#]*)(?:#[^\]|]*)?(?:\\?\|[^\]]*)?\]\]")
 WIKILINK_TEXT_RE = re.compile(r"\[\[([^\]|#]*)(?:#[^\]|]*)?(?:\\?\|([^\]]*))?\]\]")
+
+
+def supports_temperature(model_name: str) -> bool:
+    """o1/o3/o4/gpt-5 계열 추론 모델은 temperature 파라미터를 제한하므로 제외한다."""
+    low = (model_name or "").strip().lower()
+    return not low.startswith(("o1", "o3", "o4", "gpt-5"))
 
 
 def select_device() -> str:
@@ -294,6 +314,7 @@ async def generate_query_wiki_markdown_async(
     title_hint: str,
     related: list[dict],
     client: Any,
+    model_name: str | None = None,
 ) -> tuple[str, bool, str | None]:
     """문서 없이 사용자 질의만으로 8개 목차 위키 마크다운을 생성한다."""
     if client is None:
@@ -309,15 +330,17 @@ async def generate_query_wiki_markdown_async(
         f"[기존 연관 위키 후보]\n{related_block}"
     )
     try:
-        model_name = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-        res = await client.chat.completions.create(
-            model=model_name,
-            temperature=0.25,
-            messages=[
+        resolved_model = (model_name or "").strip() or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+        kwargs: dict[str, Any] = {
+            "model": resolved_model,
+            "messages": [
                 {"role": "system", "content": QUERY_WIKI_SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
             ],
-        )
+        }
+        if supports_temperature(resolved_model):
+            kwargs["temperature"] = 0.25
+        res = await client.chat.completions.create(**kwargs)
         md = (res.choices[0].message.content or "").strip()
         if not md.startswith("# "):
             md = f"# {title_hint}\n\n{md}"
@@ -372,6 +395,7 @@ async def generate_wiki_markdown_async(
     pdf_text: str,
     related: list[dict],
     client: Any,
+    model_name: str | None = None,
 ) -> tuple[str, bool, str | None]:
     """FastAPI 비동기 서버에서 AsyncOpenAI 싱글턴을 재사용해 위키 마크다운을 생성한다."""
     if client is None:
@@ -388,15 +412,17 @@ async def generate_wiki_markdown_async(
         f"[PDF 본문]\n{sample_text(pdf_text)}"
     )
     try:
-        model_name = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-        res = await client.chat.completions.create(
-            model=model_name,
-            temperature=0.2,
-            messages=[
+        resolved_model = (model_name or "").strip() or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+        kwargs: dict[str, Any] = {
+            "model": resolved_model,
+            "messages": [
                 {"role": "system", "content": WIKI_SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
             ],
-        )
+        }
+        if supports_temperature(resolved_model):
+            kwargs["temperature"] = 0.2
+        res = await client.chat.completions.create(**kwargs)
         md = (res.choices[0].message.content or "").strip()
         if not md.startswith("# "):
             md = f"# {title_hint}\n\n{md}"
@@ -406,7 +432,7 @@ async def generate_wiki_markdown_async(
 
 
 def chunks_from_markdown(page_id: str, title: str, markdown: str) -> list[dict]:
-    """생성된 위키 마크다운을 build_index.py와 동일한 스키마로 청킹한다."""
+    """생성된 위키 마크다운을 build_index.py와 동일한 '대제목 > ## 중제목' 스키마로 청킹한다."""
     out: list[dict] = []
     for i, sec in enumerate(re.split(r"^## ", markdown, flags=re.M)):
         head, _, body = sec.partition("\n") if i else ("", "", sec)
@@ -414,7 +440,7 @@ def chunks_from_markdown(page_id: str, title: str, markdown: str) -> list[dict]:
         if len(body) < 20:
             continue
         section = head.strip()
-        prefix = f"{title} > {section}\n"
+        prefix = f"{title} > {section}\n" if section else f"{title}\n"
         pieces = split_with_overlap(prefix, body)
         for part_idx, chunk_text in enumerate(pieces):
             suffix = f"#{section or '개요'}" + (f" ({part_idx + 1})" if len(pieces) > 1 else "")
@@ -454,8 +480,10 @@ def commit_wiki_page(
     saved_path = uploads_dir / summary_filename
     saved_path.write_text(markdown, encoding="utf-8")
 
-    local_wiki_dir = Path.home() / "Documents/study-wiki/wiki" / kind
-    if local_wiki_dir.exists():
+    active_wiki = get_active_wiki_dir()
+    if active_wiki.exists():
+        local_wiki_dir = active_wiki / kind
+        local_wiki_dir.mkdir(parents=True, exist_ok=True)
         (local_wiki_dir / summary_filename).write_text(markdown, encoding="utf-8")
 
     # 2. 노드 추가 또는 갱신
@@ -609,6 +637,143 @@ def commit_wiki_page(
         "edgesAdded": edges_added,
         "chunksAdded": len(new_chunks),
         "savedPath": str(saved_path.relative_to(ROOT)),
+    }
+    return updated_data, updated_emb, updated_chunks, summary
+
+
+def delete_wiki_page(
+    *,
+    page_id: str,
+    data: dict,
+    chunks: list[dict],
+    emb: np.ndarray,
+) -> tuple[dict, np.ndarray, list[dict], dict]:
+    """위키 페이지를 그래프(public/data.json + public/bodies), RAG 색인(index/),
+    그리고 로컬 마크다운 파일(wiki_uploads/ 및 ~/Documents/study-wiki/wiki/)에서 함께 삭제한다."""
+    nodes: list[dict] = list(data["nodes"])
+    target = next((n for n in nodes if n["id"] == page_id), None)
+    if target is None:
+        raise KeyError(f"페이지를 찾을 수 없습니다: {page_id}")
+
+    deleted_files: list[str] = []
+    safe_name = re.sub(r'[\\/:*?"<>|]+', "_", page_id).strip() or "untitled"
+    candidate_names = {f"{page_id}.md", f"{safe_name}.md", f"{safe_name}_자료요약.md"}
+    if target.get("summaryFile"):
+        candidate_names.add(str(target["summaryFile"]))
+
+    # 1. 로컬 마크다운 파일 삭제 (프로젝트 내 wiki_uploads/ + 로컬 study-wiki/wiki/)
+    uploads_dir = (ROOT / "wiki_uploads").resolve()
+    if uploads_dir.exists():
+        for name in candidate_names:
+            p = (uploads_dir / name).resolve()
+            if p.is_relative_to(uploads_dir) and p.is_file():
+                p.unlink()
+                deleted_files.append(str(p.relative_to(ROOT)))
+
+    local_wiki_root = get_active_wiki_dir().resolve()
+    if local_wiki_root.exists():
+        kind_dir = target.get("kind", "")
+        search_dirs = [local_wiki_root / kind_dir] if kind_dir else []
+        search_dirs.extend(d for d in local_wiki_root.iterdir() if d.is_dir() and d not in search_dirs)
+        for d in search_dirs:
+            if not d.exists():
+                continue
+            for name in candidate_names:
+                p = (d / name).resolve()
+                if p.is_relative_to(local_wiki_root) and p.is_file():
+                    p.unlink()
+                    deleted_files.append(str(p))
+
+    # 2. public/bodies/<bodyIdx>.md 삭제
+    body_idx = target.get("bodyIdx")
+    if body_idx is not None:
+        body_path = ROOT / "public" / "bodies" / f"{body_idx}.md"
+        if body_path.is_file():
+            body_path.unlink()
+            deleted_files.append(str(body_path.relative_to(ROOT)))
+
+    # 3. data.json 노드·엣지·임베딩엣지·용어사전 갱신
+    new_nodes = [n for n in nodes if n["id"] != page_id]
+    by_id = {n["id"]: n for n in new_nodes}
+    new_edges = [e for e in data["edges"] if e["source"] != page_id and e["target"] != page_id]
+    edges_removed = len(data["edges"]) - len(new_edges)
+    new_emb_edges = [
+        e for e in data.get("embEdges", [])
+        if e["source"] != page_id and e["target"] != page_id
+    ]
+    new_words = [w for w in data.get("words", []) if w["id"] != page_id]
+
+    # 4. degree / subject.pages / subjectLinks 재계산
+    deg = {n["id"]: 0 for n in new_nodes}
+    for e in new_edges:
+        a, b = e["source"], e["target"]
+        if a in deg:
+            deg[a] += 1
+        if b in deg:
+            deg[b] += 1
+    for n in new_nodes:
+        n["degree"] = deg[n["id"]]
+
+    subj_keys = {s["id"] for s in data["subjects"]}
+    new_subjects = [
+        {**s, "pages": sum(1 for n in new_nodes if s["id"] in n["subjects"])}
+        for s in data["subjects"]
+    ]
+    shared: dict[tuple[str, str], list[str]] = {}
+    for n in new_nodes:
+        if n["kind"] != "concepts":
+            continue
+        ss = sorted(set(n["subjects"]))
+        for i in range(len(ss)):
+            for j in range(i + 1, len(ss)):
+                shared.setdefault((ss[i], ss[j]), []).append(n["id"])
+    cross: dict[tuple[str, str], int] = {}
+    for e in new_edges:
+        a, b = e["source"], e["target"]
+        if a not in by_id or b not in by_id:
+            continue
+        for sa in set(by_id[a]["subjects"]):
+            for sb in set(by_id[b]["subjects"]):
+                if sa != sb:
+                    key = tuple(sorted((sa, sb)))
+                    cross[key] = cross.get(key, 0) + 1
+    subject_links = [
+        {"source": a, "target": b, "concepts": shared.get((a, b), []), "crossLinks": cross.get((a, b), 0)}
+        for (a, b) in sorted(set(shared) | set(cross))
+        if a in subj_keys and b in subj_keys
+    ]
+
+    updated_data = {
+        **data,
+        "nodes": new_nodes,
+        "edges": new_edges,
+        "embEdges": new_emb_edges,
+        "words": new_words,
+        "subjects": new_subjects,
+        "subjectLinks": subject_links,
+    }
+    (ROOT / "public" / "data.json").write_text(json.dumps(updated_data, ensure_ascii=False), encoding="utf-8")
+
+    # 5. RAG 임베딩 색인에서 해당 페이지 청크 제거
+    keep_idx = [i for i, c in enumerate(chunks) if c["page"] != page_id]
+    chunks_removed = len(chunks) - len(keep_idx)
+    updated_chunks = [chunks[i] for i in keep_idx]
+    updated_emb = (
+        np.ascontiguousarray(emb[keep_idx], dtype=np.float32)
+        if keep_idx
+        else np.empty((0, 384), dtype=np.float32)
+    )
+    idx_dir = ROOT / "index"
+    idx_dir.mkdir(exist_ok=True)
+    np.save(idx_dir / "embeddings.npy", updated_emb)
+    (idx_dir / "chunks.json").write_text(json.dumps(updated_chunks, ensure_ascii=False), encoding="utf-8")
+
+    summary = {
+        "deletedId": page_id,
+        "title": target.get("title", page_id),
+        "edgesRemoved": edges_removed,
+        "chunksRemoved": chunks_removed,
+        "deletedFiles": deleted_files,
     }
     return updated_data, updated_emb, updated_chunks, summary
 

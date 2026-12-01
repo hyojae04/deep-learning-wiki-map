@@ -6,10 +6,21 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-WIKI = Path(sys.argv[1]).expanduser() if len(sys.argv) > 1 else Path.home() / "Documents/study-wiki/wiki"
-if not (WIKI / "index.md").exists():
-    sys.exit(f"위키 폴더를 찾지 못했습니다: {WIKI}")
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from workspace_util import ensure_wiki_dir, get_active_wiki_dir  # noqa: E402
+
+WIKI = get_active_wiki_dir(sys.argv[1] if len(sys.argv) > 1 else None)
+if not WIKI.exists():
+    if len(sys.argv) > 1:
+        sys.exit(f"위키 폴더를 찾지 못했습니다: {WIKI}")
+    ensure_wiki_dir(WIKI)
+if not WIKI.is_dir():
+    sys.exit(f"위키 경로가 폴더가 아닙니다: {WIKI}")
 SKIP = {"index", "log", "용어사전"}  # 모든 페이지에 링크하는 허브라 그래프에서 뺀다
+VALID_KINDS = {"concepts", "courses", "exams", "questions"}
 
 LINK = re.compile(r"\[\[([^\]|#]*)(?:#([^\]|]*))?(?:\\?\|[^\]]*)?\]\]")
 
@@ -28,7 +39,7 @@ def links(text):
 
 
 def subject_label(key):  # "2-2_데이터_분석_입문" → "데이터 분석 입문"
-    return key.split("_", 1)[1].replace("_", " ")
+    return key.split("_", 1)[1].replace("_", " ") if "_" in key else key
 
 
 def build():
@@ -38,7 +49,8 @@ def build():
         if name in SKIP:
             continue
         front, body = split_front(path.read_text(encoding="utf-8"))
-        kind = path.parent.name  # concepts / courses / exams / questions
+        raw_kind = path.parent.name  # concepts / courses / exams / questions
+        kind = raw_kind if raw_kind in VALID_KINDS else "concepts"
         title = next((l[2:].strip() for l in body.splitlines() if l.startswith("# ")), name)
         if kind == "courses":
             m = re.search(r"^course:\s*(\S+)", front, re.M)
@@ -47,6 +59,8 @@ def build():
             # concepts의 courses: ["[[index#2-2_자료구조|자료구조]]", ...]
             line = re.search(r"^courses:(.*)$", front, re.M)
             subjects = [s for _, s in LINK.findall(line.group(1))] if line else []
+            if not subjects and path.parent != WIKI and raw_kind not in VALID_KINDS:
+                subjects = [raw_kind]
         nodes[name] = {"id": name, "kind": kind, "title": title, "subjects": subjects}
         bodies[name] = body
 
@@ -64,66 +78,77 @@ def build():
         years = {s[0] for s in n["subjects"]}
         n["year"] = "both" if len(years) > 1 else (years.pop() if years else "none")
 
-    gloss = (WIKI / "용어사전.md").read_text(encoding="utf-8")
-    sections = re.split(r"^## ", gloss, flags=re.M)
-    sec = {s.split("\n", 1)[0].strip(): s for s in sections}
-
-    def table_rows(text):
-        rows = []
-        for line in text.splitlines():
-            if line.startswith("|") and not re.match(r"^\|[-| ]+\|$", line):
-                cells = [c.strip() for c in re.split(r"(?<!\\)\|", line.strip())[1:-1]]
-                rows.append(cells)
-        return rows[1:]  # 머리글 제외
-
-    # 1. 같은 말, 다른 뜻
-    homonyms = []
-    part1 = next(v for k, v in sec.items() if k.startswith("1."))
-    for block in re.split(r"^### ", part1, flags=re.M)[1:]:
-        head, rest = block.split("\n", 1)
-        note = " ".join(l[1:].strip() for l in rest.splitlines() if l.startswith(">"))
-        senses = [
-            {"where": r[0], "meaning": r[1], "pages": [p for p in links(r[2]) if p in nodes]}
-            for r in table_rows(rest) if len(r) >= 3
-        ]
-        homonyms.append({"term": head.strip(), "note": note, "senses": senses})
-
-    # 2. 과목을 넘나드는 같은 원리
-    bridges = []
-    part2 = next(v for k, v in sec.items() if k.startswith("2."))
-    for r in table_rows(part2):
-        if len(r) >= 3:
-            bridges.append({"from": r[0], "to": r[1], "why": r[2],
-                            "fromPages": [p for p in links(r[0]) if p in nodes],
-                            "toPages": [p for p in links(r[1]) if p in nodes]})
-
-    # 3. 전체 용어 (워드 클라우드 + 실제 본문 출현 빈도 랭킹)
+    homonyms, bridges, words = [], [], []
+    gloss_path = WIKI / "용어사전.md"
     lower_bodies = [b.lower() for b in bodies.values()]
-    words = []
-    part3 = next(v for k, v in sec.items() if k.startswith("3."))
-    for r in table_rows(part3):
-        ls = links(r[0])
-        if ls and ls[0] in nodes:
-            wid = ls[0]
-            title = nodes[wid]["title"]
-            raw_terms = [wid, title.split("(")[0].strip()]
-            m_en = re.search(r"\(([^)]+)\)", title)
-            if m_en:
-                raw_terms.append(m_en.group(1).strip())
-            terms = []
-            for t in raw_terms:
-                low = t.strip().lower()
-                if len(low) >= 2 and low not in terms:
-                    terms.append(low)
-            pat = re.compile("|".join(re.escape(t) for t in sorted(terms, key=len, reverse=True)))
-            mentions, page_hits = 0, 0
-            for txt in lower_bodies:
-                cnt = len(pat.findall(txt))
-                if cnt:
-                    mentions += cnt
-                    page_hits += 1
-            words.append({"id": wid, "def": r[1], "courses": r[2] if len(r) > 2 else "",
-                          "mentions": mentions, "pageHits": page_hits})
+    if gloss_path.exists():
+        gloss = gloss_path.read_text(encoding="utf-8")
+        sections = re.split(r"^## ", gloss, flags=re.M)
+        sec = {s.split("\n", 1)[0].strip(): s for s in sections}
+
+        def table_rows(text):
+            rows = []
+            for line in text.splitlines():
+                if line.startswith("|") and not re.match(r"^\|[-| ]+\|$", line):
+                    cells = [c.strip() for c in re.split(r"(?<!\\)\|", line.strip())[1:-1]]
+                    rows.append(cells)
+            return rows[1:]  # 머리글 제외
+
+        # 1. 같은 말, 다른 뜻
+        part1 = next((v for k, v in sec.items() if k.startswith("1.")), "")
+        for block in re.split(r"^### ", part1, flags=re.M)[1:]:
+            head, rest = block.split("\n", 1)
+            note = " ".join(l[1:].strip() for l in rest.splitlines() if l.startswith(">"))
+            senses = [
+                {"where": r[0], "meaning": r[1], "pages": [p for p in links(r[2]) if p in nodes]}
+                for r in table_rows(rest) if len(r) >= 3
+            ]
+            homonyms.append({"term": head.strip(), "note": note, "senses": senses})
+
+        # 2. 과목을 넘나드는 같은 원리
+        part2 = next((v for k, v in sec.items() if k.startswith("2.")), "")
+        for r in table_rows(part2):
+            if len(r) >= 3:
+                bridges.append({"from": r[0], "to": r[1], "why": r[2],
+                                "fromPages": [p for p in links(r[0]) if p in nodes],
+                                "toPages": [p for p in links(r[1]) if p in nodes]})
+
+        # 3. 전체 용어 (워드 클라우드 + 실제 본문 출현 빈도 랭킹)
+        part3 = next((v for k, v in sec.items() if k.startswith("3.")), "")
+        for r in table_rows(part3):
+            ls = links(r[0])
+            if ls and ls[0] in nodes:
+                wid = ls[0]
+                title = nodes[wid]["title"]
+                raw_terms = [wid, title.split("(")[0].strip()]
+                m_en = re.search(r"\(([^)]+)\)", title)
+                if m_en:
+                    raw_terms.append(m_en.group(1).strip())
+                terms = []
+                for t in raw_terms:
+                    low = t.strip().lower()
+                    if len(low) >= 2 and low not in terms:
+                        terms.append(low)
+                pat = re.compile("|".join(re.escape(t) for t in sorted(terms, key=len, reverse=True)))
+                mentions, page_hits = 0, 0
+                for txt in lower_bodies:
+                    cnt = len(pat.findall(txt))
+                    if cnt:
+                        mentions += cnt
+                        page_hits += 1
+                words.append({"id": wid, "def": r[1], "courses": r[2] if len(r) > 2 else "",
+                              "mentions": mentions, "pageHits": page_hits})
+    else:
+        # 용어사전.md가 없는 사용자 지정 폴더는 문서 제목/첫 줄로 용어사전을 자동 구성
+        for wid, n in nodes.items():
+            first_line = next((l.strip() for l in bodies[wid].splitlines() if l.strip() and not l.startswith("#")), "")
+            words.append({
+                "id": wid,
+                "def": first_line[:180] or f"{n['title']} 문서",
+                "courses": ", ".join(subject_label(s) for s in n["subjects"]),
+                "mentions": n["degree"],
+                "pageHits": max(1, n["degree"]),
+            })
 
     # 과목 연결: 두 과목이 함께 다루는 개념 수
     subj_keys = sorted({s for n in nodes.values() for s in n["subjects"]})
@@ -169,7 +194,6 @@ def build():
     }
 
     # 자체 점검
-    assert nodes and edges and homonyms and bridges and words, "용어사전 또는 위키 구조가 바뀜"
     assert all(a in nodes and b in nodes for a, b in edges)
     assert all(l["source"] in subj_keys and l["target"] in subj_keys for l in subject_links)
     assert links("[[a\\|b]] [[c#d|e]] [[f]]") == ["a", "c", "f"]

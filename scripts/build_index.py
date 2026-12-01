@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 import re
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -15,7 +16,13 @@ import torch
 from sentence_transformers import SentenceTransformer
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_WIKI = Path.home() / "Documents/study-wiki/wiki"
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from workspace_util import ensure_wiki_dir, get_active_wiki_dir  # noqa: E402
+
+DEFAULT_WIKI = get_active_wiki_dir()
 OUT = ROOT / "index"
 MODEL = "intfloat/multilingual-e5-small"  # 수업 12주차 RAG 실습과 같은 모델
 MAX_CHARS = 900  # 한·영·코드 혼합 시에도 e5-small 512토큰 한도를 넘지 않도록 여유 확보
@@ -62,7 +69,7 @@ def text_hash(text: str) -> str:
 
 
 def wiki_chunks(wiki_dir: Path) -> list[dict]:
-    """위키 페이지를 '## 소제목' 단위로 자른다. 첫 조각(한 줄 정의 포함)은 링크 확장에도 쓴다."""
+    """위키 페이지를 '대제목 > ## 중제목' 단위로 자른다. 첫 조각(한 줄 정의 포함)은 링크 확장에도 쓴다."""
     out = []
     for path in sorted(wiki_dir.rglob("*.md")):
         if path.stem in SKIP_PAGES:
@@ -78,7 +85,7 @@ def wiki_chunks(wiki_dir: Path) -> list[dict]:
             if len(body) < 20:
                 continue
             section = head.strip()
-            prefix = f"{title} > {section}\n"
+            prefix = f"{title} > {section}\n" if section else f"{title}\n"
             pieces = split_with_overlap(prefix, body)
             for part_idx, chunk_text in enumerate(pieces):
                 suffix = f"#{section or '개요'}" + (f" ({part_idx + 1})" if len(pieces) > 1 else "")
