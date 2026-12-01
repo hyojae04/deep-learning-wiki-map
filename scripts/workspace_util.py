@@ -3,10 +3,34 @@ import json
 import os
 from pathlib import Path
 
+# HuggingFace Xet CAS 전송 오류·저속 현상 방지 (표준 HTTPS CDN 사용)
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
 ROOT = Path(__file__).resolve().parent.parent
 WORKSPACE_CONFIG = ROOT / "index" / "workspace_config.json"
 LEGACY_DEFAULT_WIKI = Path.home() / "Documents" / "study-wiki" / "wiki"
 PORTABLE_DEFAULT_WIKI = ROOT / "wiki"
+DEFAULT_EMBEDDING_MODEL = "nlpai-lab/KURE-v1"
+
+
+def get_embedding_model_name() -> str:
+    return (os.getenv("EMBEDDING_MODEL") or "").strip() or DEFAULT_EMBEDDING_MODEL
+
+
+def format_query(text: str, model_name: str | None = None) -> str:
+    """e5 / arctic 계열은 'query: ' 접두사를 붙이고, KURE / BGE 계열은 원문을 그대로 사용한다."""
+    name = (model_name or get_embedding_model_name()).lower()
+    if "e5" in name or "arctic" in name:
+        return "query: " + text
+    return text
+
+
+def format_passage(text: str, model_name: str | None = None) -> str:
+    """e5 계열은 'passage: ' 접두사를 붙이고, KURE / BGE 계열은 원문을 그대로 사용한다."""
+    name = (model_name or get_embedding_model_name()).lower()
+    if "e5" in name:
+        return "passage: " + text
+    return text
 
 
 def get_default_wiki_dir() -> Path:

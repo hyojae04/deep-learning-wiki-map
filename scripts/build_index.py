@@ -20,13 +20,18 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from workspace_util import ensure_wiki_dir, get_active_wiki_dir  # noqa: E402
+from workspace_util import (  # noqa: E402
+    ensure_wiki_dir,
+    format_passage,
+    get_active_wiki_dir,
+    get_embedding_model_name,
+)
 
 DEFAULT_WIKI = get_active_wiki_dir()
 OUT = ROOT / "index"
-MODEL = "intfloat/multilingual-e5-small"  # 수업 12주차 RAG 실습과 같은 모델
-MAX_CHARS = 900  # 한·영·코드 혼합 시에도 e5-small 512토큰 한도를 넘지 않도록 여유 확보
-OVERLAP_CHARS = 150
+MODEL = get_embedding_model_name()
+MAX_CHARS = 1800  # KURE-v1은 최대 8,192토큰을 지원해 긴 섹션도 문맥 유실 없이 인코딩 가능
+OVERLAP_CHARS = 250
 SKIP_PAGES = {"index", "log"}
 WIKILINK_RE = re.compile(r"\[\[([^\]|#]*)(?:#[^\]|]*)?(?:\\?\|([^\]]*))?\]\]")
 
@@ -101,24 +106,32 @@ def wiki_chunks(wiki_dir: Path) -> list[dict]:
     return out
 
 
-def load_existing_cache() -> dict[str, np.ndarray]:
-    """기존 색인에서 해시 → 임베딩 매핑을 읽어 증분 색인에 재사용한다."""
+def load_existing_cache() -> tuple[dict[str, np.ndarray], int | None]:
+    """기존 색인에서 해시 → 임베딩 매핑을 읽어 증분 색인에 재사용한다. 모델이 바뀌면 캐시를 무효화한다."""
     emb_path = OUT / "embeddings.npy"
     chunks_path = OUT / "chunks.json"
+    meta_path = OUT / "model_meta.json"
     if not (emb_path.exists() and chunks_path.exists()):
-        return {}
+        return {}, None
     try:
+        if meta_path.exists():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if meta.get("model") != MODEL:
+                return {}, None
+        else:
+            # 이전 버전(e5-small) 색인이면 새 모델 전환 시 전체 재색인
+            return {}, None
         old_chunks = json.loads(chunks_path.read_text(encoding="utf-8"))
         old_emb = np.load(emb_path)
-        if len(old_chunks) != len(old_emb) or old_emb.ndim != 2 or old_emb.shape[1] != 384:
-            return {}
+        if len(old_chunks) != len(old_emb) or old_emb.ndim != 2 or old_emb.shape[1] == 0:
+            return {}, None
         cache: dict[str, np.ndarray] = {}
         for c, vec in zip(old_chunks, old_emb):
             h = c.get("hash") or text_hash(c["text"])
             cache[h] = vec
-        return cache
+        return cache, int(old_emb.shape[1])
     except Exception:
-        return {}
+        return {}, None
 
 
 def main():
@@ -134,38 +147,46 @@ def main():
     chunks = wiki_chunks(wiki_dir)
     assert chunks, "위키 조각이 없습니다"
 
-    cache = {} if args.force else load_existing_cache()
+    cache, cached_dim = ({}, None) if args.force else load_existing_cache()
     to_encode_idx = [i for i, c in enumerate(chunks) if c["hash"] not in cache]
     reused = len(chunks) - len(to_encode_idx)
-    print(f"위키 조각 {len(chunks)}개 (캐시 재사용 {reused}개 · 신규 임베딩 {len(to_encode_idx)}개)")
+    print(f"모델: {MODEL} | 위키 조각 {len(chunks)}개 (캐시 재사용 {reused}개 · 신규 임베딩 {len(to_encode_idx)}개)")
 
-    emb = np.empty((len(chunks), 384), dtype=np.float32)
-    for i, c in enumerate(chunks):
-        if c["hash"] in cache:
-            emb[i] = cache[c["hash"]]
-
+    new_emb: np.ndarray | None = None
+    emb_dim = cached_dim
     if to_encode_idx:
         device = select_device()
-        batch_size = 128 if device in ("cuda", "mps") else 64
+        batch_size = 32 if device in ("cuda", "mps") else 16
         print(f"임베딩 장치: {device} (batch_size={batch_size})")
         model = SentenceTransformer(MODEL, device=device)
-        texts = ["passage: " + chunks[i]["text"] for i in to_encode_idx]
+        emb_dim = int(model.get_sentence_embedding_dimension() or 1024)
+        texts = [format_passage(chunks[i]["text"], MODEL) for i in to_encode_idx]
         with torch.inference_mode():
-            # e5는 문서 앞에 'passage: ', 질문 앞에 'query: '를 붙인다. 정규화하면 내적 = 코사인 유사도
             new_emb = model.encode(
                 texts,
                 batch_size=batch_size,
                 normalize_embeddings=True,
                 show_progress_bar=True,
             ).astype(np.float32)
+
+    assert emb_dim is not None and emb_dim > 0, "임베딩 차원을 결정하지 못했습니다"
+    emb = np.empty((len(chunks), emb_dim), dtype=np.float32)
+    for i, c in enumerate(chunks):
+        if c["hash"] in cache:
+            emb[i] = cache[c["hash"]]
+    if new_emb is not None:
         for pos, vec in zip(to_encode_idx, new_emb):
             emb[pos] = vec
 
     emb = np.ascontiguousarray(emb, dtype=np.float32)
-    assert emb.shape == (len(chunks), 384) and np.allclose(np.linalg.norm(emb[:5], axis=1), 1, atol=1e-3)
+    assert emb.shape == (len(chunks), emb_dim) and np.allclose(np.linalg.norm(emb[:5], axis=1), 1, atol=1e-3)
     OUT.mkdir(exist_ok=True)
     np.save(OUT / "embeddings.npy", emb)
     (OUT / "chunks.json").write_text(json.dumps(chunks, ensure_ascii=False), encoding="utf-8")
+    (OUT / "model_meta.json").write_text(
+        json.dumps({"model": MODEL, "dim": emb_dim}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
     print(f"저장: {OUT}/embeddings.npy {emb.shape}, chunks.json")
 
 

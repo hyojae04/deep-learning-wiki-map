@@ -13,7 +13,14 @@ const candidates = isWin
 const pythonBin = candidates.find(cmd => !cmd.includes(root) || existsSync(cmd)) ?? (isWin ? 'python' : 'python3');
 const args = process.argv.slice(2);
 
-const res = spawnSync(pythonBin, args, { stdio: 'inherit', cwd: root });
+const res = spawnSync(pythonBin, args, {
+  stdio: 'inherit',
+  cwd: root,
+  env: {
+    ...process.env,
+    HF_HUB_DISABLE_XET: process.env.HF_HUB_DISABLE_XET ?? '1',
+  },
+});
 if (res.error) {
   console.error(`Python 실행 실패 (${pythonBin}): ${res.error.message}`);
   process.exit(1);

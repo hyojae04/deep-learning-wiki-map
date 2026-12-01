@@ -36,11 +36,14 @@ from ingest_pdf import (  # noqa: E402
     extract_pdf_text,
     find_related_concepts,
     generate_query_wiki_markdown_async,
+    ingest_pdf_concepts_async,
     generate_wiki_markdown_async,
     get_active_wiki_dir,
     set_active_wiki_dir,
     supports_temperature,
 )
+
+from workspace_util import format_query, get_embedding_model_name  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")  # OPENAI_API_KEY, OPENAI_MODEL — 키는 이 서버만 읽고 웹 화면으로 보내지 않는다
@@ -55,7 +58,8 @@ def select_device() -> str:
 
 
 DEVICE = select_device()
-model = SentenceTransformer("intfloat/multilingual-e5-small", device=DEVICE)
+EMBEDDING_MODEL = get_embedding_model_name()
+model = SentenceTransformer(EMBEDDING_MODEL, device=DEVICE)
 emb = np.ascontiguousarray(np.load(ROOT / "index/embeddings.npy"), dtype=np.float32)
 chunks = json.loads((ROOT / "index/chunks.json").read_text(encoding="utf-8"))
 assert len(chunks) == len(emb), "색인이 맞지 않습니다. scripts/build_index.py를 다시 실행하세요"
@@ -115,7 +119,7 @@ def resolve_llm_config(request: Request) -> tuple[Any, str]:
 def encode_query(question: str) -> bytes:
     """반복 질문의 임베딩 재계산을 피하기 위해 LRU 캐싱한다."""
     with torch.inference_mode():
-        vec = model.encode(["query: " + question], normalize_embeddings=True)[0].astype(np.float32)
+        vec = model.encode([format_query(question, EMBEDDING_MODEL)], normalize_embeddings=True)[0].astype(np.float32)
     return vec.tobytes()
 
 
@@ -130,7 +134,7 @@ class IngestQuery(BaseModel):
     kind: str = Field(default="concepts")
 
 
-MISSING_SCORE_THRESHOLD = 0.83
+MISSING_SCORE_THRESHOLD = 0.50
 STOPWORDS = {"뭐야", "무엇", "무엇인가", "어디에", "어떻게", "왜", "알려줘", "설명해줘", "설명", "차이", "비교", "정의", "예시", "실제로", "쓰여", "사용"}
 
 
@@ -351,11 +355,32 @@ async def ingest_pdf(
 
     title_hint = title.strip() or Path(filename).stem
     async with _ingest_lock:
+        client, model_name = resolve_llm_config(request)
+        # 개념 문서 + LLM 사용 가능: 사서 매뉴얼 방식(전체 읽기 → 개념 분해 → 기존 개념 보강/새 개념 생성)
+        if kind == "concepts" and client is not None:
+            new_data, new_emb, new_chunks, pages, notes = await ingest_pdf_concepts_async(
+                filename=filename, pdf_text=pdf_text, subject=subject, model=model,
+                data=data, chunks=chunks, emb=emb, client=client, model_name=model_name,
+            )
+            if pages:
+                _rebuild_graph_index(new_data, new_chunks, new_emb)
+                first = pages[0]
+                return {
+                    **{k: first[k] for k in ("node", "linkedIds", "edgesAdded", "chunksAdded", "savedPath", "markdown", "related")},
+                    "pageCount": page_count,
+                    "usedLlm": True,
+                    "note": " / ".join(notes) or None,
+                    "pages": [
+                        {k: p[k] for k in ("node", "savedPath", "edgesAdded", "chunksAdded", "augmented")}
+                        for p in pages
+                    ],
+                }
+            # 개념을 하나도 못 뽑았으면 아래 단일 자료요약 방식으로 진행
+
         related, inferred_subjects = await asyncio.to_thread(
             find_related_concepts, pdf_text, title_hint, model, emb, chunks, data
         )
         subjects = [subject] if subject else inferred_subjects
-        client, model_name = resolve_llm_config(request)
         md, used_llm, note = await generate_wiki_markdown_async(
             title_hint, filename, pdf_text, related, client, model_name
         )

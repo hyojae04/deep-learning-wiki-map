@@ -6,6 +6,7 @@
     "data": "node scripts/run_py.mjs scripts/build_data.py",
     "index": "node scripts/run_py.mjs scripts/build_index.py",
     "project": "node scripts/run_py.mjs scripts/project_embeddings.py",
+    "eval": "node scripts/run_py.mjs scripts/eval_embeddings.py",
     "ingest": "node scripts/run_py.mjs scripts/ingest_pdf.py",
     "server": "node scripts/run_py.mjs scripts/server.py",
     "dev": "vite",

@@ -5,6 +5,7 @@ CLI 실행:
   .venv/bin/python scripts/ingest_pdf.py <PDF 경로> [--subject 2-2_딥러닝프로그래밍] [--kind concepts] [--title 제목]
 """
 import argparse
+import asyncio
 from collections import Counter
 from datetime import datetime, timezone
 import hashlib
@@ -29,8 +30,11 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from workspace_util import (  # noqa: E402
     WORKSPACE_CONFIG,
+    format_passage,
+    format_query,
     get_active_wiki_dir,
     get_default_wiki_dir,
+    get_embedding_model_name,
     set_active_wiki_dir,
 )
 
@@ -38,9 +42,9 @@ load_dotenv(ROOT / ".env")
 
 DEFAULT_WIKI_DIR = get_default_wiki_dir()
 
-MODEL_NAME = "intfloat/multilingual-e5-small"
-MAX_CHARS = 900
-OVERLAP_CHARS = 150
+MODEL_NAME = get_embedding_model_name()
+MAX_CHARS = 1800
+OVERLAP_CHARS = 250
 LINK_RE = re.compile(r"\[\[([^\]|#]*)(?:#[^\]|]*)?(?:\\?\|[^\]]*)?\]\]")
 WIKILINK_TEXT_RE = re.compile(r"\[\[([^\]|#]*)(?:#[^\]|]*)?(?:\\?\|([^\]]*))?\]\]")
 
@@ -141,7 +145,7 @@ def find_related_concepts(
             excerpts.append(f"{title_hint}\n{pdf_text[s:s + 800]}")
 
     with torch.inference_mode():
-        vecs = model.encode(["query: " + ex for ex in excerpts], normalize_embeddings=True).astype(np.float32)
+        vecs = model.encode([format_query(ex, MODEL_NAME) for ex in excerpts], normalize_embeddings=True).astype(np.float32)
     q = vecs.mean(axis=0)
     norm = float(np.linalg.norm(q))
     if norm > 0:
@@ -217,11 +221,11 @@ WIKI_SYSTEM_PROMPT = """너는 컴퓨터공학 개인 위키(LLM Wiki) 편집자
 ## 4. 왜 필요한가
 (이 개념·기술이 등장한 배경과 해결하는 문제)
 
-## 5. 활용
-(실제 쓰임새, 적용 분야, 대표 사례)
+## 5. 한계
+(단점·트레이드오프, 그래서 다음에 무엇이 나왔나)
 
-## 6. 한계
-(단점, 트레이드오프, 주의할 점이나 한계)
+## 6. 코드에서는
+(PDF의 실습 코드에서 이 개념에 해당하는 부분. 코드가 없으면 "- PDF에 관련 코드 없음")
 
 ## 7. 관련 개념
 (아래 [기존 연관 위키 후보] 중 실제로 의미 있게 연결되는 항목만 골라 반드시 `[[페이지ID]]` 형식으로 링크하고, 어떤 원리나 맥락으로 이어지는지 1문장씩 설명한다)
@@ -231,6 +235,28 @@ WIKI_SYSTEM_PROMPT = """너는 컴퓨터공학 개인 위키(LLM Wiki) 편집자
 
 2. PDF에 없는 사실을 지어내지 않되, 비유나 한계처럼 PDF에 직접 적히지 않은 항목은 본문 맥락에 맞게 간결히 보완한다.
 3. `[[페이지ID]]`는 반드시 [기존 연관 위키 후보]에 제시된 정확한 ID만 사용한다."""
+
+
+# 사서 매뉴얼(study-wiki/CLAUDE.md) 방식: PDF → 핵심 개념 분해 → 기존 개념 보강 / 새 개념 생성
+MAX_CONCEPTS_PER_PDF = 10
+
+CONCEPT_EXTRACT_PROMPT = """너는 컴퓨터공학 개인 위키 사서다. 강의 PDF의 한 구간을 읽고 이 구간의 핵심 개념을 뽑는다.
+JSON 객체 하나만 출력한다: {"concepts": [{"name": "개념명", "tags": ["과목명", "분야"], "notes": "이 구간에서 이 개념에 대해 말하는 핵심 내용(정의·원리·수식과 기호 의미·코드)을 불릿으로"}]}
+규칙:
+- 개념은 최대 6개. 강의 목차·인사말·과제 안내는 개념이 아니다.
+- [기존 개념 목록]에 같은 개념이 있으면 name은 그 이름을 글자 그대로 쓴다.
+- notes에는 PDF에 적힌 사실만 쓴다."""
+
+CONCEPT_AUGMENT_PROMPT = """너는 컴퓨터공학 개인 위키 사서다. [기존 문서]를 새 PDF 내용으로 보강한다.
+기존 내용은 다시 쓰지 않는다. 새로 덧붙일 내용만, 덧붙일 섹션의 제목(기존 문서의 `## ` 제목과 글자 그대로 같게)과 함께 출력한다.
+출력 형식 (마크다운만, 덧붙일 것이 없는 섹션은 생략):
+## <기존 섹션 제목>
+- 새 내용
+규칙:
+1. 기존 문서에 이미 있는 내용은 반복하지 않는다.
+2. 기존 설명과 충돌하면 "⚠️ 충돌: <무엇이 어떻게 다른지>" 줄을 남긴다.
+3. 출처 섹션에는 "- 업로드 PDF: <파일명>" 한 줄을 덧붙인다.
+4. `[[페이지ID]]`는 [기존 연관 위키 후보]에 제시된 정확한 ID만 사용한다."""
 
 
 QUERY_WIKI_SYSTEM_PROMPT = """너는 컴퓨터공학 개인 위키(LLM Wiki) 편집자다.
@@ -283,8 +309,8 @@ def fallback_markdown(title: str, filename: str, pdf_text: str, related: list[di
         f"## 2. 쉬운 비유\n(LLM 미연결로 자동 비유 생략 — OPENAI_API_KEY 설정 시 자동 생성됩니다)\n\n"
         f"## 3. 원리\n{body_bullets}\n\n"
         f"## 4. 왜 필요한가\n- `{filename}`에서 다루는 핵심 문제를 해결하기 위해 필요하다.\n\n"
-        f"## 5. 활용\n- 본문에서 제시된 개념과 사례에 활용된다.\n\n"
-        f"## 6. 한계\n- PDF 원문 및 추가 학습을 통해 적용 조건과 한계를 함께 검토해야 한다.\n\n"
+        f"## 5. 한계\n- PDF 원문 및 추가 학습을 통해 적용 조건과 한계를 함께 검토해야 한다.\n\n"
+        f"## 6. 코드에서는\n- PDF에 관련 코드 없음\n\n"
         f"## 7. 관련 개념\n{rel_lines}\n\n"
         f"## 8. 출처\n- 업로드 PDF: `{filename}`\n"
     )
@@ -468,23 +494,32 @@ def commit_wiki_page(
     data: dict,
     chunks: list[dict],
     emb: np.ndarray,
-    source: str = "pdf",
+    source: str | None = "pdf",
     source_file: str | None = None,
+    file_text: str | None = None,
+    filename: str | None = None,
+    wiki_path: Path | None = None,
+    relayout: bool = True,
 ) -> tuple[dict, np.ndarray, list[dict], dict]:
-    """생성된 위키 문서를 디스크(wiki_uploads, public/data.json, public/bodies, index/)에 증분 반영한다."""
+    """생성된 위키 문서를 디스크(wiki_uploads, public/data.json, public/bodies, index/)에 증분 반영한다.
+    file_text: 위키 파일에 쓸 전체 텍스트(frontmatter 포함). bodies·청크에는 markdown(본문)만 쓴다.
+    source=None: 기존 페이지 보강이므로 노드의 출처 표시(source/summaryFile)를 바꾸지 않는다."""
     # 1. 마크다운 원본 보관 (PDF는 <제목>_자료요약.md 형식으로 트래킹)
     safe_name = re.sub(r'[\\/:*?"<>|]+', "_", page_id).strip() or "untitled"
-    summary_filename = f"{safe_name}_자료요약.md" if source == "pdf" else f"{safe_name}.md"
+    summary_filename = filename or (f"{safe_name}_자료요약.md" if source == "pdf" else f"{safe_name}.md")
+    file_text = file_text or markdown
     uploads_dir = ROOT / "wiki_uploads"
     uploads_dir.mkdir(exist_ok=True)
     saved_path = uploads_dir / summary_filename
-    saved_path.write_text(markdown, encoding="utf-8")
+    saved_path.write_text(file_text, encoding="utf-8")
 
     active_wiki = get_active_wiki_dir()
-    if active_wiki.exists():
+    if wiki_path is not None:
+        wiki_path.write_text(file_text, encoding="utf-8")
+    elif active_wiki.exists():
         local_wiki_dir = active_wiki / kind
         local_wiki_dir.mkdir(parents=True, exist_ok=True)
-        (local_wiki_dir / summary_filename).write_text(markdown, encoding="utf-8")
+        (local_wiki_dir / summary_filename).write_text(file_text, encoding="utf-8")
 
     # 2. 노드 추가 또는 갱신
     nodes: list[dict] = list(data["nodes"])
@@ -508,11 +543,12 @@ def commit_wiki_page(
         node["kind"] = kind
         node["subjects"] = subjects
         node["year"] = year
-        node["source"] = source
-        node["summaryFile"] = summary_filename
-        if source_file:
-            node["sourceFile"] = source_file
-        node["addedAt"] = added_at
+        if source:
+            node["source"] = source
+            node["summaryFile"] = summary_filename
+            if source_file:
+                node["sourceFile"] = source_file
+            node["addedAt"] = added_at
     else:
         body_idx = max((n.get("bodyIdx", -1) for n in nodes), default=-1) + 1
         node = {
@@ -523,8 +559,7 @@ def commit_wiki_page(
             "degree": 0,
             "year": year,
             "bodyIdx": body_idx,
-            "source": source,
-            "summaryFile": summary_filename,
+            **({"source": source, "summaryFile": summary_filename} if source else {}),
             **({"sourceFile": source_file} if source_file else {}),
             "addedAt": added_at,
         }
@@ -545,7 +580,7 @@ def commit_wiki_page(
 
     # 마크다운에 충분히 안 묶였더라도 임베딩 유사도가 높은 상위 개념 자동 연결
     for r in related[:5]:
-        if r["id"] in by_id and r["id"] != page_id and r["score"] >= 0.78:
+        if r["id"] in by_id and r["id"] != page_id and r["score"] >= 0.58:
             linked_targets.add(r["id"])
 
     for t in linked_targets:
@@ -603,13 +638,14 @@ def commit_wiki_page(
     new_chunks = chunks_from_markdown(page_id, title, markdown)
     keep_idx = [i for i, c in enumerate(chunks) if c["page"] != page_id]
     kept_chunks = [chunks[i] for i in keep_idx]
-    kept_emb = emb[keep_idx] if keep_idx else np.empty((0, 384), dtype=np.float32)
+    emb_dim = emb.shape[1] if emb.ndim == 2 and emb.shape[1] > 0 else (model.get_sentence_embedding_dimension() or 1024)
+    kept_emb = emb[keep_idx] if keep_idx else np.empty((0, emb_dim), dtype=np.float32)
 
     if new_chunks:
         with torch.inference_mode():
             new_vecs = model.encode(
-                ["passage: " + c["text"] for c in new_chunks],
-                batch_size=64,
+                [format_passage(c["text"], MODEL_NAME) for c in new_chunks],
+                batch_size=32,
                 normalize_embeddings=True,
             ).astype(np.float32)
         updated_emb = np.ascontiguousarray(np.vstack([kept_emb, new_vecs]), dtype=np.float32)
@@ -623,13 +659,14 @@ def commit_wiki_page(
     np.save(idx_dir / "embeddings.npy", updated_emb)
     (idx_dir / "chunks.json").write_text(json.dumps(updated_chunks, ensure_ascii=False), encoding="utf-8")
 
-    # 새 노드의 실제 임베딩 2D 좌표(embPos)도 함께 갱신
-    try:
-        from project_embeddings import attach_embedding_layout
-        attach_embedding_layout(updated_data, updated_chunks, updated_emb)
-        (ROOT / "public" / "data.json").write_text(json.dumps(updated_data, ensure_ascii=False), encoding="utf-8")
-    except Exception:
-        pass
+    # 새 노드의 실제 임베딩 2D 좌표(embPos)도 함께 갱신 (여러 페이지를 연속 반영할 땐 마지막에 한 번만)
+    if relayout:
+        try:
+            from project_embeddings import attach_embedding_layout
+            attach_embedding_layout(updated_data, updated_chunks, updated_emb)
+            (ROOT / "public" / "data.json").write_text(json.dumps(updated_data, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
 
     summary = {
         "node": node,
@@ -639,6 +676,222 @@ def commit_wiki_page(
         "savedPath": str(saved_path.relative_to(ROOT)),
     }
     return updated_data, updated_emb, updated_chunks, summary
+
+
+def split_front(text: str) -> tuple[str, str]:
+    """build_data.split_front와 같은 규칙: (frontmatter 내용, 본문)."""
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            return text[3:end].strip("\n"), text[end + 4:].lstrip("\n")
+    return "", text
+
+
+def set_front_line(front: str, key: str, value: str) -> str:
+    """frontmatter의 `key:` 줄을 바꾸고, 없으면 끝에 추가한다. 다른 줄은 그대로 둔다."""
+    line = f"{key}: {value}"
+    if re.search(rf"^{key}:.*$", front, re.M):
+        return re.sub(rf"^{key}:.*$", lambda _: line, front, count=1, flags=re.M)
+    return f"{front}\n{line}" if front else line
+
+
+def courses_value(subjects: list[str]) -> str:
+    """build_data가 과목을 읽는 형식: ["[[index#2-2_자료구조|자료구조]]", ...]"""
+    label = lambda s: s.split("_", 1)[1].replace("_", " ") if "_" in s else s
+    return json.dumps([f"[[index#{s}|{label(s)}]]" for s in subjects], ensure_ascii=False)
+
+
+def split_pdf_parts(pdf_text: str, max_len: int = 12000) -> list[str]:
+    """PDF 전체를 페이지 경계([p.N])에서 max_len 이하 구간으로 나눈다. 한 페이지가 넘치면 그 페이지만 단독 구간."""
+    parts: list[str] = []
+    cur = ""
+    for page in re.split(r"\n\n(?=\[p\.\d+\]\n)", pdf_text):
+        if cur and len(cur) + len(page) + 2 > max_len:
+            parts.append(cur)
+            cur = page
+        else:
+            cur = f"{cur}\n\n{page}" if cur else page
+    if cur:
+        parts.append(cur)
+    return parts
+
+
+def merge_sections(body: str, additions: str) -> str:
+    """additions의 `## 섹션` 내용을 body의 같은 이름 섹션 끝에 덧붙인다(기존 내용은 지우지 않음).
+    번호는 무시하고 이름으로 맞추며, 맞는 섹션이 없으면 문서 끝에 새 섹션으로 붙인다."""
+    def parse(md: str) -> tuple[str, list[list[str]]]:
+        pieces = re.split(r"^## ", md, flags=re.M)
+        secs = [[p.partition("\n")[0].strip(), p.partition("\n")[2].rstrip()] for p in pieces[1:]]
+        return pieces[0].rstrip(), secs
+
+    norm = lambda h: re.sub(r"^\d+\.\s*", "", h).split("—")[0].strip()
+    head, secs = parse(body)
+    _, adds = parse(additions)
+    for name, text in adds:
+        text = text.strip()
+        if not text:
+            continue
+        hit = next((s for s in secs if norm(s[0]) == norm(name)), None)
+        if hit:
+            hit[1] = f"{hit[1]}\n{text}" if hit[1] else text
+        else:
+            secs.append([name, text])
+    return head + "\n\n" + "\n\n".join(f"## {h}\n{t}" for h, t in secs) + "\n"
+
+
+async def _chat(client: Any, model_name: str, system: str, user: str, json_mode: bool = False) -> str:
+    kwargs: dict[str, Any] = {
+        "model": model_name,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+    }
+    if supports_temperature(model_name):
+        kwargs["temperature"] = 0.2
+    if json_mode:
+        kwargs["response_format"] = {"type": "json_object"}
+    res = await client.chat.completions.create(**kwargs)
+    return (res.choices[0].message.content or "").strip()
+
+
+async def ingest_pdf_concepts_async(
+    *,
+    filename: str,
+    pdf_text: str,
+    subject: str,
+    model: SentenceTransformer,
+    data: dict,
+    chunks: list[dict],
+    emb: np.ndarray,
+    client: Any,
+    model_name: str,
+) -> tuple[dict, np.ndarray, list[dict], list[dict], list[str]]:
+    """사서 매뉴얼 방식: PDF 전체를 구간별로 읽어 핵심 개념을 뽑고,
+    기존 개념 페이지는 섹션 끝에 덧붙여 보강하고 없는 개념은 frontmatter 포함 새 페이지로 만든다.
+    반환: (data, emb, chunks, 반영된 페이지 목록, 참고 메모). 개념을 못 뽑으면 페이지 목록이 빈다."""
+    notes_out: list[str] = []
+    all_ids = {n["id"] for n in data["nodes"]}
+    concept_by_name: dict[str, dict] = {}
+    for n in data["nodes"]:
+        if n["kind"] == "concepts":
+            concept_by_name[n["id"].lower()] = n
+            concept_by_name.setdefault(n["title"].lower(), n)
+    existing_names = ", ".join(sorted(n["id"] for n in data["nodes"] if n["kind"] == "concepts"))
+
+    # 1. 전체 구간에서 핵심 개념 추출 후 이름 기준 병합
+    merged: dict[str, dict] = {}
+    parts = split_pdf_parts(pdf_text)
+    for i, part in enumerate(parts, 1):
+        try:
+            raw = await _chat(
+                client, model_name, CONCEPT_EXTRACT_PROMPT,
+                f"[파일명] {filename}\n[기존 개념 목록] {existing_names}\n\n[PDF 본문 {i}/{len(parts)}]\n{part}",
+                json_mode=True,
+            )
+            items = json.loads(raw).get("concepts", [])
+        except Exception as e:
+            notes_out.append(f"{i}번째 구간 개념 추출 실패({e})")
+            continue
+        for it in items if isinstance(items, list) else []:
+            name = str(it.get("name", "")).strip()
+            body = str(it.get("notes", "")).strip()
+            if not name or not body:
+                continue
+            m = merged.setdefault(name.lower(), {"name": name, "tags": [], "notes": []})
+            m["notes"].append(body)
+            m["tags"] += [str(t) for t in it.get("tags", []) if str(t) not in m["tags"]]
+
+    concepts = list(merged.values())[:MAX_CONCEPTS_PER_PDF]
+    if len(merged) > MAX_CONCEPTS_PER_PDF:
+        notes_out.append(f"개념 {len(merged)}개 중 앞의 {MAX_CONCEPTS_PER_PDF}개만 반영했습니다.")
+
+    # 2. 개념별로 보강 또는 생성 → 커밋 (t-SNE 재배치는 마지막 한 번만)
+    pages: list[dict] = []
+    today = datetime.now().strftime("%Y-%m-%d")
+    wiki_root = get_active_wiki_dir()
+    for ci, c in enumerate(concepts):
+        notes = "\n".join(c["notes"])
+        existing = concept_by_name.get(c["name"].lower())
+        try:
+            related, inferred = await asyncio.to_thread(
+                find_related_concepts, f"{c['name']}\n{notes}", c["name"], model, emb, chunks, data
+            )
+            if existing:
+                page_id = existing["id"]
+                related = [r for r in related if r["id"] != page_id]
+                path = next(wiki_root.rglob(f"{page_id}.md"), None) if wiki_root.exists() else None
+                if path is not None:
+                    old_text = path.read_text(encoding="utf-8")
+                elif existing.get("bodyIdx") is not None:
+                    old_text = (ROOT / "public" / "bodies" / f"{existing['bodyIdx']}.md").read_text(encoding="utf-8")
+                else:
+                    old_text = f"# {existing['title']}\n"
+                front, body = split_front(old_text)
+                related_block = "\n".join(f"- ID: `{r['id']}` | 제목: {r['title']}" for r in related)
+                additions = await _chat(
+                    client, model_name, CONCEPT_AUGMENT_PROMPT,
+                    f"[파일명] {filename}\n\n[기존 연관 위키 후보]\n{related_block}\n\n"
+                    f"[기존 문서]\n{body}\n\n[새 PDF에서 이 개념에 대한 내용]\n{notes}",
+                )
+                body = merge_sections(body, additions)
+                subjects = sorted(set(existing.get("subjects", [])) | ({subject} if subject else set()))
+                front = set_front_line(front, "updated", today)
+                if subjects != sorted(existing.get("subjects", [])):
+                    front = set_front_line(front, "courses", courses_value(subjects))
+                title = existing["title"]
+                commit_kw = dict(source=None, wiki_path=path, filename=f"{path.stem}.md" if path else None)
+            else:
+                page_id = c["name"] if c["name"] not in all_ids else f"{c['name']} (개념)"
+                md, ok, note = await generate_wiki_markdown_async(c["name"], filename, notes, related, client, model_name)
+                if note:
+                    notes_out.append(f"{c['name']}: {note}")
+                _, body = split_front(md)
+                subjects = [subject] if subject else inferred
+                tags = c["tags"] or [s.split("_", 1)[-1] for s in subjects]
+                front = "\n".join([
+                    f"tags: [{', '.join(tags)}]",
+                    f"courses: {courses_value(subjects)}",
+                    "understanding: 🔴",
+                    f"updated: {today}",
+                ])
+                title = next((l[2:].strip() for l in body.splitlines() if l.startswith("# ")), c["name"])
+                safe = re.sub(r'[\\/:*?"<>|]+', "_", page_id).strip() or "untitled"
+                commit_kw = dict(source="pdf", filename=f"{safe}.md")
+
+            data, emb, chunks, summary = await asyncio.to_thread(
+                commit_wiki_page,
+                page_id=page_id,
+                title=title,
+                kind="concepts",
+                subjects=subjects,
+                markdown=body,
+                file_text=f"---\n{front}\n---\n{body}",
+                related=related,
+                model=model,
+                data=data,
+                chunks=chunks,
+                emb=emb,
+                source_file=filename,
+                relayout=ci == len(concepts) - 1,
+                **commit_kw,
+            )
+            all_ids.add(page_id)
+            pages.append({
+                **summary,
+                "augmented": bool(existing),
+                "markdown": body,
+                "related": [{k: r[k] for k in ("id", "title", "score", "via")} for r in related[:6]],
+            })
+        except Exception as e:
+            notes_out.append(f"{c['name']} 반영 실패({e})")
+
+    if pages and len(pages) != len(concepts):
+        # 마지막 개념이 실패했으면 재배치가 안 됐으므로 한 번 더 수행
+        try:
+            from project_embeddings import attach_embedding_layout
+            attach_embedding_layout(data, chunks, emb)
+            (ROOT / "public" / "data.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+    return data, emb, chunks, pages, notes_out
 
 
 def delete_wiki_page(
@@ -758,10 +1011,11 @@ def delete_wiki_page(
     keep_idx = [i for i, c in enumerate(chunks) if c["page"] != page_id]
     chunks_removed = len(chunks) - len(keep_idx)
     updated_chunks = [chunks[i] for i in keep_idx]
+    emb_dim = emb.shape[1] if emb.ndim == 2 and emb.shape[1] > 0 else 1024
     updated_emb = (
         np.ascontiguousarray(emb[keep_idx], dtype=np.float32)
         if keep_idx
-        else np.empty((0, 384), dtype=np.float32)
+        else np.empty((0, emb_dim), dtype=np.float32)
     )
     idx_dir = ROOT / "index"
     idx_dir.mkdir(exist_ok=True)

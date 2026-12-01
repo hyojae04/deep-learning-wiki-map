@@ -108,10 +108,10 @@ def attach_embedding_layout(data: dict, chunks: list[dict], emb: np.ndarray) -> 
         nodes[node_idx]["embPos"] = [round(float(x), 1), round(float(y), 1)]
         nodes[node_idx]["embPos3d"] = [round(float(x3), 1), round(float(y3), 1), round(float(z3), 1)]
         src_id = nodes[node_idx]["id"]
-        top_nbrs = np.argsort(-sim[pos])[:2]
+        top_nbrs = np.argsort(-sim[pos])[:3]
         for nbr_pos in top_nbrs:
             sc = float(sim[pos, nbr_pos])
-            if sc < 0.80:
+            if sc < 0.62:
                 continue
             dst_id = nodes[node_indices[int(nbr_pos)]]["id"]
             key = tuple(sorted((src_id, dst_id)))

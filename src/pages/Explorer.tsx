@@ -92,7 +92,7 @@ const Intro = memo(function Intro({ view, layoutMode, wiki, onOpen, onDetail }: 
         <Heading level={3}>{layoutMode === 'embedding' ? '실제 임베딩 공간 배치' : '위키 전체 연결 (과목 군집)'}</Heading>
         <Text>
           {layoutMode === 'embedding'
-            ? `위키 페이지 ${wiki.nodes.length}개의 384차원 multilingual-e5-small 임베딩을 코사인 거리 기반 t-SNE로 2D 투영했습니다. 의미가 비슷한 개념끼리 가까이 모이고, 선은 임베딩 최근접 이웃(유사도 ≥ 0.80)을 잇습니다.`
+            ? `위키 페이지 ${wiki.nodes.length}개의 1024차원 nlpai-lab/KURE-v1 임베딩을 코사인 거리 기반 t-SNE로 2D/3D 투영했습니다. 의미가 비슷한 개념끼리 가까이 모이고, 선은 임베딩 최근접 이웃(유사도 ≥ 0.62)을 잇습니다.`
             : `위키 페이지 ${wiki.nodes.length}개와 페이지 사이 링크 ${wiki.edges.length}개를 과목별 군집으로 그렸습니다. 큰 원일수록 연결이 많은 개념입니다.`}
         </Text>
         <Text type="supporting" color="secondary">
