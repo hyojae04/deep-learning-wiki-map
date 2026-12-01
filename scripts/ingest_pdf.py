@@ -461,7 +461,8 @@ def chunks_from_markdown(page_id: str, title: str, markdown: str) -> list[dict]:
     """생성된 위키 마크다운을 build_index.py와 동일한 '대제목 > ## 중제목' 스키마로 청킹한다."""
     out: list[dict] = []
     for i, sec in enumerate(re.split(r"^## ", markdown, flags=re.M)):
-        head, _, body = sec.partition("\n") if i else ("", "", sec)
+        # 첫 구간의 "# 제목" 줄은 접두사와 중복이라 지운다 (제목만 남은 조각이 첫 청크가 되는 것 방지)
+        head, _, body = sec.partition("\n") if i else ("", "", re.sub(r"^# .*$", "", sec, count=1, flags=re.M))
         body = WIKILINK_TEXT_RE.sub(lambda m: m.group(2) or m.group(1), body).strip()
         if len(body) < 20:
             continue

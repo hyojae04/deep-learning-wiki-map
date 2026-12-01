@@ -85,7 +85,8 @@ def wiki_chunks(wiki_dir: Path) -> list[dict]:
             text = text[end + 4:] if end != -1 else text
         title = next((l[2:].strip() for l in text.splitlines() if l.startswith("# ")), path.stem)
         for i, sec in enumerate(re.split(r"^## ", text, flags=re.M)):
-            head, _, body = sec.partition("\n") if i else ("", "", sec)
+            # 첫 구간의 "# 제목" 줄은 접두사와 중복이라 지운다 (제목만 남은 조각이 첫 청크가 되는 것 방지)
+            head, _, body = sec.partition("\n") if i else ("", "", re.sub(r"^# .*$", "", sec, count=1, flags=re.M))
             body = WIKILINK_RE.sub(lambda m: m.group(2) or m.group(1), body).strip()
             if len(body) < 20:
                 continue
