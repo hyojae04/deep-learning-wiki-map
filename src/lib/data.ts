@@ -7,7 +7,6 @@ export type WikiNode = {
   year: '1' | '2' | 'both' | 'none';
   bodyIdx?: number;
   embPos?: [number, number];
-  embPos3d?: [number, number, number];
   source?: 'pdf' | 'query';
   sourceFile?: string;
   summaryFile?: string;

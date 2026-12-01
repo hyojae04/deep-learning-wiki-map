@@ -6,6 +6,26 @@ import { findBest, type ViewProps } from './types';
 
 export type WikiLayoutMode = 'embedding' | 'subject';
 
+export type WikiGraphFilters = {
+  showConcepts: boolean;
+  showCourses: boolean;
+  showYear1: boolean;
+  showYear2: boolean;
+  showBoth: boolean;
+  showClusters: boolean;
+  selectedSubjects: string[];
+};
+
+export const DEFAULT_WIKI_FILTERS: WikiGraphFilters = {
+  showConcepts: true,
+  showCourses: true,
+  showYear1: true,
+  showYear2: true,
+  showBoth: true,
+  showClusters: true,
+  selectedSubjects: [],
+};
+
 type N = WikiNode & d3.SimulationNodeDatum;
 type E = { source: N; target: N; score?: number };
 type Cluster = { id: string; label: string; hull: [number, number][] | null; pts: [number, number][]; cx: number; top: number };
@@ -89,8 +109,15 @@ function computeEmbeddingLayout(wiki: Wiki): WikiLayout {
   const nbr = new Map(nodes.map(n => [n.id, new Set<string>()]));
   edges.forEach(e => { nbr.get(e.source.id)!.add(e.target.id); nbr.get(e.target.id)!.add(e.source.id); });
   const top = new Set(nodes.filter(n => n.kind === 'concepts').sort((a, b) => b.degree - a.degree).slice(0, 28).map(n => n.id));
+  const clusters: Cluster[] = wiki.subjects.map(s => {
+    const pts = nodes.filter(n => n.subjects.length === 1 && n.subjects[0] === s.id).map(n => [n.x!, n.y!] as [number, number]);
+    const hull = pts.length >= 3 ? d3.polygonHull(pts) : null;
+    const cx = d3.mean(pts, p => p[0]) ?? 0;
+    const topY = d3.min(pts, p => p[1]) ?? 0;
+    return { id: s.id, label: s.label, hull, pts, cx, top: topY };
+  }).filter(c => c.pts.length > 0);
 
-  const result = { nodes, edges, nbr, top, clusters: [] };
+  const result = { nodes, edges, nbr, top, clusters };
   embeddingLayoutCache.set(wiki, result);
   return result;
 }
@@ -105,7 +132,8 @@ const WikiGraph = memo(function WikiGraph({
   search,
   onSearchDone,
   layoutMode = 'embedding',
-}: ViewProps & { layoutMode?: WikiLayoutMode; onClearFocus?: () => void }) {
+  filters = DEFAULT_WIKI_FILTERS,
+}: ViewProps & { layoutMode?: WikiLayoutMode; filters?: WikiGraphFilters; onClearFocus?: () => void }) {
   const svgRef = useRef<SVGSVGElement>(null);
   const gRef = useRef<SVGGElement>(null);
   const zoom = useZoom(svgRef, gRef);
@@ -150,6 +178,32 @@ const WikiGraph = memo(function WikiGraph({
     onSearchDone(false);
   }, [search]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const selectedSubjectSet = useMemo(
+    () => (filters.selectedSubjects.length ? new Set(filters.selectedSubjects) : null),
+    [filters.selectedSubjects],
+  );
+
+  const visibleNodes = useMemo(() => nodes.filter(d => {
+    const kindOk = d.kind === 'concepts' ? filters.showConcepts : filters.showCourses;
+    if (!kindOk) return false;
+    if (d.year === '1' && !filters.showYear1) return false;
+    if (d.year === '2' && !filters.showYear2) return false;
+    if (d.year !== '1' && d.year !== '2' && !filters.showBoth) return false;
+    if (selectedSubjectSet && !d.subjects.some(s => selectedSubjectSet.has(s))) return false;
+    return true;
+  }), [nodes, filters, selectedSubjectSet]);
+
+  const visibleClusters = useMemo(
+    () => (selectedSubjectSet ? clusters.filter(c => selectedSubjectSet.has(c.id)) : clusters),
+    [clusters, selectedSubjectSet],
+  );
+
+  const visibleIdSet = useMemo(() => new Set(visibleNodes.map(n => n.id)), [visibleNodes]);
+  const visibleEdges = useMemo(
+    () => edges.filter(e => visibleIdSet.has(e.source.id) && visibleIdSet.has(e.target.id)),
+    [edges, visibleIdSet],
+  );
+
   const active = hover ?? focusId;
   const activeNbr = active ? nbr.get(active) : undefined;
   const activeSubjects = active ? wiki.byId.get(active)?.subjects : undefined;
@@ -167,11 +221,11 @@ const WikiGraph = memo(function WikiGraph({
         if (e.target === svgRef.current) { setHover(null); onStatus(null); onClearFocus?.(); }
       }}>
       <g ref={gRef}>
-        {clusters.length > 0 && (
+        {filters.showClusters && visibleClusters.length > 0 && (
           <g style={{ pointerEvents: 'none' }}>
-            {clusters.map(c => {
+            {visibleClusters.map(c => {
               const on = subject ? c.id === subject : !active || !!activeSubjects?.includes(c.id);
-              const hullOp = on ? 0.55 : 0.14;
+              const hullOp = on ? (layoutMode === 'embedding' ? 0.28 : 0.55) : 0.1;
               return (
                 <g key={c.id}>
                   {c.hull ? (
@@ -190,20 +244,20 @@ const WikiGraph = memo(function WikiGraph({
           </g>
         )}
         <g style={{ pointerEvents: 'none' }}>
-          {edges.map((e, i) => (
+          {visibleEdges.map((e, i) => (
             <line key={i} x1={e.source.x} y1={e.source.y} x2={e.target.x} y2={e.target.y}
               stroke={COLOR.edge}
               strokeOpacity={active ? (edgeOn(e) ? 0 : 0.12) : (layoutMode === 'embedding' ? 0.35 : 0.55)} />
           ))}
         </g>
         <g style={{ pointerEvents: 'none' }}>
-          {active && edges.filter(edgeOn).map((e, i) => (
+          {active && visibleEdges.filter(edgeOn).map((e, i) => (
             <line key={i} x1={e.source.x} y1={e.source.y} x2={e.target.x} y2={e.target.y}
               stroke={COLOR.edgeStrong} strokeWidth={1.6} strokeDasharray="6 4" />
           ))}
         </g>
         <g>
-          {nodes.map(d => {
+          {visibleNodes.map(d => {
             const isPdf = d.source === 'pdf';
             const color = isPdf ? COLOR.pdf : YEAR_COLOR[d.year];
             const on = lit(d);

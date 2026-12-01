@@ -40,8 +40,11 @@ def get_default_wiki_dir() -> Path:
     env_dir = (os.getenv("WIKI_DIR") or "").strip()
     if env_dir:
         return Path(env_dir).expanduser()
-    if LEGACY_DEFAULT_WIKI.is_dir():
-        return LEGACY_DEFAULT_WIKI
+    try:
+        if LEGACY_DEFAULT_WIKI.is_dir():
+            return LEGACY_DEFAULT_WIKI
+    except OSError:
+        pass
     return PORTABLE_DEFAULT_WIKI
 
 

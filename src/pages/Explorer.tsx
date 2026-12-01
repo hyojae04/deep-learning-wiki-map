@@ -1,9 +1,11 @@
 import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ComponentType, type ReactNode, type SVGProps } from 'react';
-import { BookOpen, Box, Circle, FilePlus2, FolderOpen, KeyRound, Network, Orbit } from 'lucide-react';
+import { BookOpen, Circle, FilePlus2, FolderOpen, KeyRound, Network, Orbit, SlidersHorizontal } from 'lucide-react';
 import { Layout, LayoutContent, LayoutPanel } from '@astryxdesign/core/Layout';
 import { SideNav, SideNavHeading, SideNavItem, SideNavSection } from '@astryxdesign/core/SideNav';
 import { Button } from '@astryxdesign/core/Button';
+import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
 import { Dialog } from '@astryxdesign/core/Dialog';
+import { Divider } from '@astryxdesign/core/Divider';
 import { IconButton } from '@astryxdesign/core/IconButton';
 import { Icon } from '@astryxdesign/core/Icon';
 import { HStack } from '@astryxdesign/core/HStack';
@@ -12,6 +14,8 @@ import { StackItem } from '@astryxdesign/core/Stack';
 import { Heading } from '@astryxdesign/core/Heading';
 import { Text } from '@astryxdesign/core/Text';
 import { Link } from '@astryxdesign/core/Link';
+import { MultiSelector } from '@astryxdesign/core/MultiSelector';
+import { Popover } from '@astryxdesign/core/Popover';
 import { Table } from '@astryxdesign/core/Table';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Selector } from '@astryxdesign/core/Selector';
@@ -24,8 +28,7 @@ import {
   setStoredApiKey,
   setStoredModel,
 } from '../lib/apiKey';
-import WikiGraph, { type WikiLayoutMode } from '../views/WikiGraph';
-import WikiGraph3D from '../views/WikiGraph3D';
+import WikiGraph, { DEFAULT_WIKI_FILTERS, type WikiGraphFilters, type WikiLayoutMode } from '../views/WikiGraph';
 import { HOMONYM_COLOR, REL_COLOR } from '../views/HomonymGraph';
 import SubjectMap, { PairDetail, PairTable, useSubjectLinks } from '../views/SubjectMap';
 import GlossaryView from '../views/GlossaryView';
@@ -92,7 +95,7 @@ const Intro = memo(function Intro({ view, layoutMode, wiki, onOpen, onDetail }: 
         <Heading level={3}>{layoutMode === 'embedding' ? '실제 임베딩 공간 배치' : '위키 전체 연결 (과목 군집)'}</Heading>
         <Text>
           {layoutMode === 'embedding'
-            ? `위키 페이지 ${wiki.nodes.length}개의 1024차원 nlpai-lab/KURE-v1 임베딩을 코사인 거리 기반 t-SNE로 2D/3D 투영했습니다. 의미가 비슷한 개념끼리 가까이 모이고, 선은 임베딩 최근접 이웃(유사도 ≥ 0.62)을 잇습니다.`
+            ? `위키 페이지 ${wiki.nodes.length}개의 1,024차원 nlpai-lab/KURE-v1 임베딩을 코사인 거리 기반 t-SNE로 2D 투영했습니다. 의미가 비슷한 개념끼리 가까이 모이고, 선은 임베딩 최근접 이웃(유사도 ≥ 0.62)을 잇습니다.`
             : `위키 페이지 ${wiki.nodes.length}개와 페이지 사이 링크 ${wiki.edges.length}개를 과목별 군집으로 그렸습니다. 큰 원일수록 연결이 많은 개념입니다.`}
         </Text>
         <Text type="supporting" color="secondary">
@@ -272,7 +275,7 @@ export default function Explorer() {
   const [error, setError] = useState<string | null>(null);
   const [view, setView] = useState<View>('wiki');
   const [layoutMode, setLayoutMode] = useState<WikiLayoutMode>('embedding');
-  const [is3D, setIs3D] = useState(false);
+  const [graphFilters, setGraphFilters] = useState<WikiGraphFilters>(DEFAULT_WIKI_FILTERS);
   const [detail, setDetail] = useState<{ key: string; node: ReactNode } | null>(null);
   const statusRef = useRef<StatusHandle>(null);
   const [query, setQuery] = useState('');
@@ -491,7 +494,7 @@ export default function Explorer() {
           <VStack height="100%">
             <StatusBar
               ref={statusRef}
-              hint={view === 'wiki' && is3D ? '드래그로 3D 회전 · 휠로 확대/축소 · 노드에 올리면 이웃 강조 · 누르면 본문' : HINT[view]}
+              hint={HINT[view]}
               isPanelOpen={isPanelOpen}
               onOpenPanel={openPanel}
               showLayoutToggle={view === 'wiki'}
@@ -499,22 +502,123 @@ export default function Explorer() {
               onLayoutModeChange={setLayoutMode}
             />
             <StackItem size="fill" style={{ minHeight: 0, overflow: 'hidden' }}>
-              {viewProps && view === 'wiki' && (is3D
-                ? <WikiGraph3D {...viewProps} layoutMode={layoutMode} onClearFocus={clearFocus} />
-                : <WikiGraph {...viewProps} layoutMode={layoutMode} onClearFocus={clearFocus} />)}
+              {viewProps && view === 'wiki' && (
+                <WikiGraph {...viewProps} layoutMode={layoutMode} filters={graphFilters} onClearFocus={clearFocus} />
+              )}
               {viewProps && view === 'subject' && <SubjectMap {...viewProps} />}
               {viewProps && view === 'glossary' && <GlossaryView {...viewProps} />}
             </StackItem>
-            <HStack hAlign="between" vAlign="center" gap={2} paddingInline={3} style={{ flexShrink: 0 }}>
+            <HStack hAlign="between" vAlign="center" gap={2} paddingInline={3} wrap="wrap" style={{ flexShrink: 0 }}>
               <Legend items={LEGEND_BY_VIEW[view]} />
               {view === 'wiki' && (
-                <Button
-                  label={is3D ? '2D 보기' : '3D 보기'}
-                  size="sm"
-                  variant={is3D ? 'primary' : 'secondary'}
-                  icon={<Icon icon={Box} size="sm" />}
-                  onClick={() => setIs3D(v => !v)}
-                />
+                <HStack gap={1.5} vAlign="center" wrap="wrap">
+                  <Popover
+                    label="그래프 표시 필터"
+                    placement="above"
+                    alignment="end"
+                    width={260}
+                    padding={3}
+                    content={
+                      <VStack gap={2}>
+                        <HStack hAlign="between" vAlign="center">
+                          <Text weight="semibold">표시 항목</Text>
+                          <Button
+                            label="초기화"
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => setGraphFilters(DEFAULT_WIKI_FILTERS)}
+                          />
+                        </HStack>
+                        <VStack gap={1}>
+                          <Text type="supporting" color="secondary">문서 유형</Text>
+                          <HStack gap={3} wrap="wrap">
+                            <CheckboxInput
+                              label="개념"
+                              size="sm"
+                              value={graphFilters.showConcepts}
+                              onChange={checked => setGraphFilters(f => ({ ...f, showConcepts: checked }))}
+                            />
+                            <CheckboxInput
+                              label="강의 노트"
+                              size="sm"
+                              value={graphFilters.showCourses}
+                              onChange={checked => setGraphFilters(f => ({ ...f, showCourses: checked }))}
+                            />
+                          </HStack>
+                        </VStack>
+                        <Divider />
+                        <VStack gap={1}>
+                          <Text type="supporting" color="secondary">학년</Text>
+                          <HStack gap={3} wrap="wrap">
+                            <CheckboxInput
+                              label="1학년"
+                              size="sm"
+                              value={graphFilters.showYear1}
+                              onChange={checked => setGraphFilters(f => ({ ...f, showYear1: checked }))}
+                            />
+                            <CheckboxInput
+                              label="2학년"
+                              size="sm"
+                              value={graphFilters.showYear2}
+                              onChange={checked => setGraphFilters(f => ({ ...f, showYear2: checked }))}
+                            />
+                            <CheckboxInput
+                              label="공통"
+                              size="sm"
+                              value={graphFilters.showBoth}
+                              onChange={checked => setGraphFilters(f => ({ ...f, showBoth: checked }))}
+                            />
+                          </HStack>
+                        </VStack>
+                        <Divider />
+                        <VStack gap={1}>
+                          <Text type="supporting" color="secondary">영역 표시</Text>
+                          <CheckboxInput
+                            label="과목 범위 (군집 영역)"
+                            size="sm"
+                            value={graphFilters.showClusters}
+                            onChange={checked => setGraphFilters(f => ({ ...f, showClusters: checked }))}
+                          />
+                        </VStack>
+                      </VStack>
+                    }
+                  >
+                    <Button
+                      label={
+                        [
+                          !graphFilters.showConcepts,
+                          !graphFilters.showCourses,
+                          !graphFilters.showYear1,
+                          !graphFilters.showYear2,
+                          !graphFilters.showBoth,
+                          !graphFilters.showClusters,
+                        ].some(Boolean)
+                          ? '표시 필터 (적용 중)'
+                          : '표시 필터'
+                      }
+                      size="sm"
+                      variant="secondary"
+                      icon={<Icon icon={SlidersHorizontal} size="sm" />}
+                    />
+                  </Popover>
+                  <MultiSelector
+                    label="세부 과목 선택"
+                    isLabelHidden
+                    size="sm"
+                    variant="secondary"
+                    placeholder="세부 과목: 전체"
+                    searchPlaceholder="과목 검색..."
+                    selectAllLabel="전체 과목 선택"
+                    hasSearch
+                    hasSelectAll
+                    hasClear
+                    options={subjectOptions}
+                    value={graphFilters.selectedSubjects}
+                    onChange={vals => setGraphFilters(f => ({ ...f, selectedSubjects: vals }))}
+                    formatValue={items => (items.length ? `세부 과목 (${items.length})` : '세부 과목: 전체')}
+                    width={180}
+                  />
+                </HStack>
               )}
             </HStack>
             {wiki && <AskBar wiki={wiki} onOpen={openPage} onDetail={handleDetail} onReload={reloadWiki} />}

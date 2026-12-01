@@ -208,7 +208,7 @@ def retrieve(question: str) -> tuple[list[dict], str]:
 
     sources = [source(i, scores, via) for i, via in picked]
     context = "\n\n".join(
-        f"[{idx}] ({s['title']}) {chunks[i]['text']}"
+        f"[{idx}] ({s['title']}) {chunks[i]['text'][:2500]}"
         for idx, ((i, _), s) in enumerate(zip(picked, sources), 1)
     )
     return sources, context

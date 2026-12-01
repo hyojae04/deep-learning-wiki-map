@@ -43,8 +43,6 @@ load_dotenv(ROOT / ".env")
 DEFAULT_WIKI_DIR = get_default_wiki_dir()
 
 MODEL_NAME = get_embedding_model_name()
-MAX_CHARS = 1800
-OVERLAP_CHARS = 250
 LINK_RE = re.compile(r"\[\[([^\]|#]*)(?:#[^\]|]*)?(?:\\?\|[^\]]*)?\]\]")
 WIKILINK_TEXT_RE = re.compile(r"\[\[([^\]|#]*)(?:#[^\]|]*)?(?:\\?\|([^\]]*))?\]\]")
 
@@ -65,30 +63,6 @@ def select_device() -> str:
 
 def text_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-
-
-def split_with_overlap(prefix: str, body: str, max_chars: int = MAX_CHARS, overlap: int = OVERLAP_CHARS) -> list[str]:
-    budget = max(200, max_chars - len(prefix))
-    if len(body) <= budget:
-        return [prefix + body]
-    parts: list[str] = []
-    start = 0
-    n = len(body)
-    while start < n:
-        end = min(n, start + budget)
-        if end < n:
-            cut = body.rfind("\n", start + budget // 2, end)
-            if cut == -1:
-                cut = body.rfind(" ", start + budget // 2, end)
-            if cut > start:
-                end = cut
-        piece = body[start:end].strip()
-        if piece:
-            parts.append(prefix + piece)
-        if end >= n:
-            break
-        start = max(end - overlap, start + 1)
-    return parts
 
 
 def extract_pdf_text(pdf_bytes: bytes) -> tuple[str, int]:
@@ -458,29 +432,34 @@ async def generate_wiki_markdown_async(
 
 
 def chunks_from_markdown(page_id: str, title: str, markdown: str) -> list[dict]:
-    """생성된 위키 마크다운을 build_index.py와 동일한 '대제목 > ## 중제목' 스키마로 청킹한다."""
-    out: list[dict] = []
+    """생성된 위키 마크다운 전체(출처/참고 제외)를 문서당 1개 임베딩 단위로 구성한다."""
+    kept_parts: list[str] = []
     for i, sec in enumerate(re.split(r"^## ", markdown, flags=re.M)):
-        # 첫 구간의 "# 제목" 줄은 접두사와 중복이라 지운다 (제목만 남은 조각이 첫 청크가 되는 것 방지)
-        head, _, body = sec.partition("\n") if i else ("", "", re.sub(r"^# .*$", "", sec, count=1, flags=re.M))
-        body = WIKILINK_TEXT_RE.sub(lambda m: m.group(2) or m.group(1), body).strip()
-        if len(body) < 20:
-            continue
-        section = head.strip()
-        prefix = f"{title} > {section}\n" if section else f"{title}\n"
-        pieces = split_with_overlap(prefix, body)
-        for part_idx, chunk_text in enumerate(pieces):
-            suffix = f"#{section or '개요'}" + (f" ({part_idx + 1})" if len(pieces) > 1 else "")
-            out.append({
-                "id": f"wiki:{page_id}{suffix}",
-                "kind": "wiki",
-                "page": page_id,
-                "title": title,
-                "section": section,
-                "text": chunk_text,
-                "hash": text_hash(chunk_text),
-            })
-    return out
+        if i == 0:
+            cleaned = re.sub(r"^# .*$", "", sec, count=1, flags=re.M).strip()
+            if cleaned:
+                kept_parts.append(cleaned)
+        else:
+            head, _, body = sec.partition("\n")
+            sec_name = head.strip()
+            if "출처" in sec_name or "참고" in sec_name:
+                continue
+            body_clean = body.strip()
+            if body_clean:
+                kept_parts.append(f"## {sec_name}\n{body_clean}")
+    full_body = WIKILINK_TEXT_RE.sub(lambda m: m.group(2) or m.group(1), "\n\n".join(kept_parts)).strip()
+    if len(full_body) < 20:
+        return []
+    doc_text = f"{title}\n\n{full_body}"
+    return [{
+        "id": f"wiki:{page_id}#전체",
+        "kind": "wiki",
+        "page": page_id,
+        "title": title,
+        "section": "전체",
+        "text": doc_text,
+        "hash": text_hash(doc_text),
+    }]
 
 
 def commit_wiki_page(
