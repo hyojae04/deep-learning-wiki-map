@@ -1,5 +1,5 @@
 import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ComponentType, type ReactNode, type SVGProps } from 'react';
-import { BookOpen, Circle, FilePlus2, FolderOpen, KeyRound, Network, Orbit, SlidersHorizontal } from 'lucide-react';
+import { BookOpen, Circle, FilePlus2, FolderOpen, KeyRound, Network, Orbit, RefreshCw, SlidersHorizontal, Trash2 } from 'lucide-react';
 import { Layout, LayoutContent, LayoutPanel } from '@astryxdesign/core/Layout';
 import { SideNav, SideNavHeading, SideNavItem, SideNavSection } from '@astryxdesign/core/SideNav';
 import { Button } from '@astryxdesign/core/Button';
@@ -19,7 +19,7 @@ import { Popover } from '@astryxdesign/core/Popover';
 import { Table } from '@astryxdesign/core/Table';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { Selector } from '@astryxdesign/core/Selector';
-import { COLOR, YEAR_COLOR, loadWiki, type Wiki } from '../lib/data';
+import { COLOR, YEAR_COLOR, loadWiki, type Wiki, type WorkspaceEntry } from '../lib/data';
 import {
   DEFAULT_MODEL,
   MODEL_OPTIONS,
@@ -199,6 +199,11 @@ const Sidebar = memo(function Sidebar({
   query,
   subject,
   subjectOptions,
+  workspacePath,
+  workspaceOptions,
+  workspaceBusy,
+  workspaceIsStale,
+  reindexing,
   isNavCollapsed,
   hasWiki,
   hasCustomKey,
@@ -206,6 +211,8 @@ const Sidebar = memo(function Sidebar({
   onQueryChange,
   onSearch,
   onSubjectChange,
+  onQuickSwitchWorkspace,
+  onQuickReindex,
   onOpenIngest,
   onOpenApiKey,
   onOpenFolder,
@@ -215,6 +222,11 @@ const Sidebar = memo(function Sidebar({
   query: string;
   subject: string | null;
   subjectOptions: { value: string; label: string }[];
+  workspacePath: string | null;
+  workspaceOptions: { value: string; label: string }[];
+  workspaceBusy: boolean;
+  workspaceIsStale: boolean;
+  reindexing: boolean;
   isNavCollapsed: boolean;
   hasWiki: boolean;
   hasCustomKey: boolean;
@@ -222,6 +234,8 @@ const Sidebar = memo(function Sidebar({
   onQueryChange: (v: string) => void;
   onSearch: () => void;
   onSubjectChange: (v: string | null) => void;
+  onQuickSwitchWorkspace: (path: string) => void;
+  onQuickReindex: () => void;
   onOpenIngest: () => void;
   onOpenApiKey: () => void;
   onOpenFolder: () => void;
@@ -237,12 +251,34 @@ const Sidebar = memo(function Sidebar({
       header={<SideNavHeading heading="과목 연결 지도" subheading="LLM Wiki 시각화" />}
       topContent={isNavCollapsed ? undefined : (
         <VStack gap={2}>
+          {workspaceOptions.length > 0 && (
+            <Selector
+              label="워크스페이스 전환"
+              isLabelHidden
+              placeholder="위키 폴더 선택"
+              options={workspaceOptions}
+              value={workspacePath ?? workspaceOptions[0]?.value ?? ''}
+              isDisabled={workspaceBusy || reindexing}
+              onChange={v => { if (v && v !== workspacePath) onQuickSwitchWorkspace(v); }}
+              width="100%"
+            />
+          )}
           <TextInput label="개념 검색" isLabelHidden type="search" startIcon="search" placeholder="이 화면에서 검색 (Enter)"
             value={query} onChange={onQueryChange} onEnter={onSearch} width="100%" />
-          <Selector label="과목 강조" isLabelHidden placeholder="과목 강조: 전체" hasClear hasSearch
+          <Selector label="과목·폴더 강조" isLabelHidden placeholder="과목·폴더 강조: 전체" hasClear hasSearch
             options={subjectOptions} value={subject} onChange={onSubjectChange} width="100%" />
           <Button label="PDF 위키 추가" variant="secondary" size="sm"
             icon={<Icon icon={FilePlus2} size="sm" />} width="100%" isDisabled={!hasWiki} onClick={onOpenIngest} />
+          <Button
+            label={reindexing ? '재색인 중…' : workspaceIsStale ? '변경 감지 · 재색인' : '현재 폴더 재색인'}
+            variant={workspaceIsStale ? 'primary' : 'ghost'}
+            size="sm"
+            icon={<Icon icon={RefreshCw} size="sm" />}
+            width="100%"
+            isLoading={reindexing}
+            isDisabled={workspaceBusy}
+            onClick={onQuickReindex}
+          />
           <Button
             label={hasCustomKey ? '개인 API 키 사용 중' : 'API 키 설정'}
             variant={hasCustomKey ? 'primary' : 'ghost'}
@@ -293,7 +329,13 @@ export default function Explorer() {
   const [folderOpen, setFolderOpen] = useState(false);
   const [folderDraft, setFolderDraft] = useState('');
   const [defaultFolder, setDefaultFolder] = useState('');
+  const [activeWorkspacePath, setActiveWorkspacePath] = useState<string | null>(null);
+  const [workspaces, setWorkspaces] = useState<WorkspaceEntry[]>([]);
+  const [workspaceIsStale, setWorkspaceIsStale] = useState(false);
+  const [reindexing, setReindexing] = useState(false);
   const [folderMdCount, setFolderMdCount] = useState<number | null>(null);
+  const [folderSubCount, setFolderSubCount] = useState<number | null>(null);
+  const [trackedFolders, setTrackedFolders] = useState<string[]>([]);
   const [folderBusy, setFolderBusy] = useState(false);
   const [folderPicking, setFolderPicking] = useState(false);
   const [folderError, setFolderError] = useState<string | null>(null);
@@ -301,7 +343,48 @@ export default function Explorer() {
   const searchReqRef = useRef<SearchRequest | null>(null);
   searchReqRef.current = searchReq;
 
-  useEffect(() => { loadWiki().then(setWiki, e => setError(String(e))); }, []);
+  const syncWorkspaceState = useCallback((info: {
+    wikiDir?: string;
+    defaultDir?: string;
+    mdCount?: number;
+    folderCount?: number;
+    folders?: string[];
+    isStale?: boolean;
+    workspaces?: WorkspaceEntry[];
+  }) => {
+    if (info.wikiDir) setActiveWorkspacePath(info.wikiDir);
+    if (info.defaultDir) setDefaultFolder(info.defaultDir);
+    if (typeof info.mdCount === 'number') setFolderMdCount(info.mdCount);
+    if (typeof info.folderCount === 'number') setFolderSubCount(info.folderCount);
+    if (Array.isArray(info.folders)) setTrackedFolders(info.folders);
+    if (typeof info.isStale === 'boolean') setWorkspaceIsStale(info.isStale);
+    if (Array.isArray(info.workspaces)) setWorkspaces(info.workspaces);
+  }, []);
+
+  const refreshWorkspaceInfo = useCallback(async () => {
+    try {
+      const r = await fetch('/api/workspace', { cache: 'no-store' });
+      if (!r.ok) return null;
+      const info = await r.json();
+      syncWorkspaceState(info);
+      return info;
+    } catch {
+      return null;
+    }
+  }, [syncWorkspaceState]);
+
+  useEffect(() => {
+    loadWiki().then(loaded => {
+      setWiki(loaded);
+      if (loaded.workspaceMeta?.isStale !== undefined) {
+        setWorkspaceIsStale(Boolean(loaded.workspaceMeta.isStale));
+      }
+      if (loaded.workspaceMeta?.wikiDir) {
+        setActiveWorkspacePath(loaded.workspaceMeta.wikiDir);
+      }
+    }, e => setError(String(e)));
+    refreshWorkspaceInfo();
+  }, [refreshWorkspaceInfo]);
 
   const setStatus = useCallback((s: string | null) => { statusRef.current?.set(s); }, []);
   const openPanel = useCallback(() => setPanelOpen(true), []);
@@ -394,17 +477,13 @@ export default function Explorer() {
   const openFolderModal = useCallback(async () => {
     setFolderOpen(true);
     setFolderError(null);
-    try {
-      const r = await fetch('/api/workspace');
-      if (!r.ok) throw new Error(`서버 응답 ${r.status}`);
-      const info = await r.json();
+    const info = await refreshWorkspaceInfo();
+    if (info) {
       setFolderDraft(info.wikiDir ?? '');
-      setDefaultFolder(info.defaultDir ?? '');
-      setFolderMdCount(typeof info.mdCount === 'number' ? info.mdCount : null);
-    } catch (e) {
-      setFolderError(`현재 폴더 정보를 불러오지 못했습니다 (${String(e)}).`);
+    } else {
+      setFolderError('현재 폴더 정보를 불러오지 못했습니다. 로컬 서버(npm run server)가 실행 중인지 확인하세요.');
     }
-  }, []);
+  }, [refreshWorkspaceInfo]);
 
   const pickFolderNative = useCallback(async () => {
     if (folderPicking || folderBusy) return;
@@ -417,6 +496,8 @@ export default function Explorer() {
       if (!payload.cancelled && payload.wikiDir) {
         setFolderDraft(payload.wikiDir);
         setFolderMdCount(typeof payload.mdCount === 'number' ? payload.mdCount : null);
+        setFolderSubCount(typeof payload.folderCount === 'number' ? payload.folderCount : null);
+        if (Array.isArray(payload.folders)) setTrackedFolders(payload.folders);
       }
     } catch (e) {
       setFolderError(`폴더 선택 실패: ${e instanceof Error ? e.message : String(e)}`);
@@ -425,29 +506,34 @@ export default function Explorer() {
     }
   }, [folderPicking, folderBusy]);
 
-  const applyFolderSelection = useCallback(async () => {
-    const dir = folderDraft.trim();
-    if (!dir || folderBusy) return;
+  const switchWorkspace = useCallback(async (dir: string, force = false) => {
+    const trimmed = dir.trim();
+    if (!trimmed || folderBusy || reindexing) return;
     setFolderBusy(true);
     setFolderError(null);
     try {
       const r = await fetch('/api/workspace/select', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ wikiDir: dir }),
+        body: JSON.stringify({ wikiDir: trimmed, force }),
       });
       const payload = await r.json();
       if (!r.ok) throw new Error(payload?.detail || `서버 응답 ${r.status}`);
+      syncWorkspaceState(payload);
       const fresh = await loadWiki(true);
       setWiki(fresh);
+      setSubject(null);
       setFocusId(null);
+      setRagHits([]);
+      setGraphFilters(DEFAULT_WIKI_FILTERS);
       setFolderOpen(false);
       showDetail(
         <VStack gap={2}>
-          <Heading level={3}>위키 폴더 변경 완료</Heading>
-          <Text>"{payload.wikiDir}" 폴더를 불러와 그래프와 RAG 색인을 갱신했습니다.</Text>
+          <Heading level={3}>{payload.fromCache ? '워크스페이스 즉시 전환 완료' : '위키 폴더 색인 완료'}</Heading>
+          <Text>"{payload.wikiDir}" 폴더를 불러왔습니다.</Text>
           <Text type="supporting" color="secondary">
-            문서 {payload.nodes}개 · 링크 {payload.edges}개 · RAG 청크 {payload.chunks}개
+            문서 {payload.nodes}개 · 하위 폴더 {payload.folderCount ?? 0}개 · 링크 {payload.edges}개 · RAG 청크 {payload.chunks}개
+            {payload.fromCache ? ' · 캐시 즉시 로드' : ''}
           </Text>
         </VStack>,
         `workspace-${Date.now()}`,
@@ -457,10 +543,106 @@ export default function Explorer() {
     } finally {
       setFolderBusy(false);
     }
-  }, [folderDraft, folderBusy, showDetail]);
+  }, [folderBusy, reindexing, syncWorkspaceState, showDetail]);
+
+  const applyFolderSelection = useCallback(() => {
+    void switchWorkspace(folderDraft, false);
+  }, [switchWorkspace, folderDraft]);
+
+  const forceReindexDraft = useCallback(() => {
+    void switchWorkspace(folderDraft, true);
+  }, [switchWorkspace, folderDraft]);
+
+  const handleQuickReindex = useCallback(async () => {
+    if (reindexing || folderBusy) return;
+    setReindexing(true);
+    try {
+      const r = await fetch('/api/workspace/reindex', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: false }),
+      });
+      const payload = await r.json();
+      if (!r.ok) throw new Error(payload?.detail || `서버 응답 ${r.status}`);
+      syncWorkspaceState(payload);
+      const fresh = await loadWiki(true);
+      setWiki(fresh);
+      setFocusId(null);
+      showDetail(
+        <VStack gap={2}>
+          <Heading level={3}>현재 폴더 재색인 완료</Heading>
+          <Text>"{payload.wikiDir}"의 마크다운 파일과 하위 폴더 변경 사항을 반영했습니다.</Text>
+          <Text type="supporting" color="secondary">
+            문서 {payload.nodes}개 · 하위 폴더 {payload.folderCount ?? 0}개 · 링크 {payload.edges}개 · RAG 청크 {payload.chunks}개
+          </Text>
+        </VStack>,
+        `reindex-${Date.now()}`,
+      );
+    } catch (e) {
+      showDetail(
+        <VStack gap={2}>
+          <Heading level={3}>재색인 실패</Heading>
+          <Text type="supporting" color="accent">{e instanceof Error ? e.message : String(e)}</Text>
+        </VStack>,
+        `reindex-err-${Date.now()}`,
+      );
+    } finally {
+      setReindexing(false);
+    }
+  }, [reindexing, folderBusy, syncWorkspaceState, showDetail]);
+
+  const handleRemoveWorkspace = useCallback(async (path: string) => {
+    try {
+      const r = await fetch('/api/workspace/remove', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wikiDir: path }),
+      });
+      if (!r.ok) return;
+      const payload = await r.json();
+      if (Array.isArray(payload.workspaces)) setWorkspaces(payload.workspaces);
+    } catch {
+      // 무시
+    }
+  }, []);
+
+  const hasYears = useMemo(
+    () => (wiki?.nodes ?? []).some(n => n.year === '1' || n.year === '2'),
+    [wiki],
+  );
+  const hasCourses = useMemo(
+    () => (wiki?.nodes ?? []).some(n => n.kind === 'courses'),
+    [wiki],
+  );
+  const hasHomonyms = (wiki?.homonyms.length ?? 0) > 0;
 
   const subjectOptions = useMemo(
-    () => (wiki?.subjects ?? []).map(s => ({ value: s.id, label: `${s.label} (${s.semester})` })), [wiki]);
+    () => (wiki?.subjects ?? []).map(s => ({
+      value: s.id,
+      label: s.semester && s.semester !== '기타' ? `${s.label} (${s.semester})` : s.label,
+    })),
+    [wiki],
+  );
+
+  const workspaceOptions = useMemo(
+    () => workspaces
+      .filter(w => w.exists)
+      .map(w => ({ value: w.path, label: `${w.name}${w.cached ? '' : ' (미색인)'}` })),
+    [workspaces],
+  );
+
+  const legendItems = useMemo(() => {
+    if (view !== 'wiki') return LEGEND_BY_VIEW[view];
+    if (hasYears) return LEGEND_BY_VIEW.wiki;
+    const base: { color: string; label: string; ring?: boolean }[] = [
+      { color: COLOR.c1, label: '폴더 · 카테고리 문서' },
+      { color: COLOR.ragHit, label: 'RAG 검색 근거 / PDF 요약' },
+    ];
+    if (hasCourses) {
+      base.push({ color: COLOR.textMuted, label: '속이 빈 원 = 강의 노트', ring: true });
+    }
+    return base;
+  }, [view, hasYears, hasCourses]);
 
   const viewProps = useMemo(() => wiki && ({
     wiki,
@@ -473,6 +655,15 @@ export default function Explorer() {
     onSearchDone,
   }), [wiki, openPage, handleDetail, setStatus, subject, focusId, searchReq, onSearchDone]);
 
+  const effectiveAskSubjects = useMemo(
+    () => (graphFilters.selectedSubjects.length ? graphFilters.selectedSubjects : (subject ? [subject] : [])),
+    [graphFilters.selectedSubjects, subject],
+  );
+  const handleAskSubjectsChange = useCallback((vals: string[]) => {
+    setGraphFilters(f => ({ ...f, selectedSubjects: vals }));
+    if (vals.length === 0) setSubject(null);
+  }, []);
+
   if (error) return <Text>데이터를 불러오지 못했습니다: {error}. 먼저 npm run data를 실행하세요.</Text>;
 
   return (
@@ -484,6 +675,11 @@ export default function Explorer() {
             query={query}
             subject={subject}
             subjectOptions={subjectOptions}
+            workspacePath={activeWorkspacePath}
+            workspaceOptions={workspaceOptions}
+            workspaceBusy={folderBusy}
+            workspaceIsStale={workspaceIsStale}
+            reindexing={reindexing}
             isNavCollapsed={isNavCollapsed}
             hasWiki={!!wiki}
             hasCustomKey={hasCustomKey}
@@ -491,6 +687,8 @@ export default function Explorer() {
             onQueryChange={setQuery}
             onSearch={search}
             onSubjectChange={setSubject}
+            onQuickSwitchWorkspace={path => { void switchWorkspace(path, false); }}
+            onQuickReindex={handleQuickReindex}
             onOpenIngest={openIngest}
             onOpenApiKey={openApiKeyModal}
             onOpenFolder={openFolderModal}
@@ -518,7 +716,7 @@ export default function Explorer() {
                 {viewProps && view === 'glossary' && <GlossaryView {...viewProps} />}
               </StackItem>
               <HStack hAlign="between" vAlign="center" gap={2} paddingInline={3} wrap="wrap" style={{ flexShrink: 0 }}>
-                <Legend items={LEGEND_BY_VIEW[view]} />
+                <Legend items={legendItems} />
                 {view === 'wiki' && (
                   <HStack gap={1.5} vAlign="center" wrap="wrap">
                     <Popover
@@ -538,62 +736,72 @@ export default function Explorer() {
                               onClick={() => setGraphFilters(DEFAULT_WIKI_FILTERS)}
                             />
                           </HStack>
-                          <VStack gap={1}>
-                            <Text type="supporting" color="secondary">문서 유형</Text>
-                            <HStack gap={3} wrap="wrap">
-                              <CheckboxInput
-                                label="개념"
-                                size="sm"
-                                value={graphFilters.showConcepts}
-                                onChange={checked => setGraphFilters(f => ({ ...f, showConcepts: checked }))}
-                              />
-                              <CheckboxInput
-                                label="강의 노트"
-                                size="sm"
-                                value={graphFilters.showCourses}
-                                onChange={checked => setGraphFilters(f => ({ ...f, showCourses: checked }))}
-                              />
-                            </HStack>
-                          </VStack>
-                          <Divider />
-                          <VStack gap={1}>
-                            <Text type="supporting" color="secondary">학년</Text>
-                            <HStack gap={3} wrap="wrap">
-                              <CheckboxInput
-                                label="1학년"
-                                size="sm"
-                                value={graphFilters.showYear1}
-                                onChange={checked => setGraphFilters(f => ({ ...f, showYear1: checked }))}
-                              />
-                              <CheckboxInput
-                                label="2학년"
-                                size="sm"
-                                value={graphFilters.showYear2}
-                                onChange={checked => setGraphFilters(f => ({ ...f, showYear2: checked }))}
-                              />
-                              <CheckboxInput
-                                label="공통"
-                                size="sm"
-                                value={graphFilters.showBoth}
-                                onChange={checked => setGraphFilters(f => ({ ...f, showBoth: checked }))}
-                              />
-                            </HStack>
-                          </VStack>
-                          <Divider />
+                          {hasCourses && (
+                            <>
+                              <VStack gap={1}>
+                                <Text type="supporting" color="secondary">문서 유형</Text>
+                                <HStack gap={3} wrap="wrap">
+                                  <CheckboxInput
+                                    label="개념"
+                                    size="sm"
+                                    value={graphFilters.showConcepts}
+                                    onChange={checked => setGraphFilters(f => ({ ...f, showConcepts: checked }))}
+                                  />
+                                  <CheckboxInput
+                                    label="강의 노트"
+                                    size="sm"
+                                    value={graphFilters.showCourses}
+                                    onChange={checked => setGraphFilters(f => ({ ...f, showCourses: checked }))}
+                                  />
+                                </HStack>
+                              </VStack>
+                              <Divider />
+                            </>
+                          )}
+                          {hasYears && (
+                            <>
+                              <VStack gap={1}>
+                                <Text type="supporting" color="secondary">학년</Text>
+                                <HStack gap={3} wrap="wrap">
+                                  <CheckboxInput
+                                    label="1학년"
+                                    size="sm"
+                                    value={graphFilters.showYear1}
+                                    onChange={checked => setGraphFilters(f => ({ ...f, showYear1: checked }))}
+                                  />
+                                  <CheckboxInput
+                                    label="2학년"
+                                    size="sm"
+                                    value={graphFilters.showYear2}
+                                    onChange={checked => setGraphFilters(f => ({ ...f, showYear2: checked }))}
+                                  />
+                                  <CheckboxInput
+                                    label="공통"
+                                    size="sm"
+                                    value={graphFilters.showBoth}
+                                    onChange={checked => setGraphFilters(f => ({ ...f, showBoth: checked }))}
+                                  />
+                                </HStack>
+                              </VStack>
+                              <Divider />
+                            </>
+                          )}
                           <VStack gap={1}>
                             <Text type="supporting" color="secondary">영역 · 특수 필터</Text>
                             <CheckboxInput
-                              label="과목 범위 (군집 영역)"
+                              label={hasYears ? '과목 범위 (군집 영역)' : '폴더 · 카테고리 영역'}
                               size="sm"
                               value={graphFilters.showClusters}
                               onChange={checked => setGraphFilters(f => ({ ...f, showClusters: checked }))}
                             />
-                            <CheckboxInput
-                              label="동음이의어 노드만 보기"
-                              size="sm"
-                              value={graphFilters.onlyHomonyms}
-                              onChange={checked => setGraphFilters(f => ({ ...f, onlyHomonyms: checked }))}
-                            />
+                            {hasHomonyms && (
+                              <CheckboxInput
+                                label="동음이의어 노드만 보기"
+                                size="sm"
+                                value={graphFilters.onlyHomonyms}
+                                onChange={checked => setGraphFilters(f => ({ ...f, onlyHomonyms: checked }))}
+                              />
+                            )}
                           </VStack>
                         </VStack>
                       }
@@ -601,13 +809,13 @@ export default function Explorer() {
                       <Button
                         label={
                           [
-                            !graphFilters.showConcepts,
-                            !graphFilters.showCourses,
-                            !graphFilters.showYear1,
-                            !graphFilters.showYear2,
-                            !graphFilters.showBoth,
+                            hasCourses && !graphFilters.showConcepts,
+                            hasCourses && !graphFilters.showCourses,
+                            hasYears && !graphFilters.showYear1,
+                            hasYears && !graphFilters.showYear2,
+                            hasYears && !graphFilters.showBoth,
                             !graphFilters.showClusters,
-                            graphFilters.onlyHomonyms,
+                            hasHomonyms && graphFilters.onlyHomonyms,
                           ].some(Boolean)
                             ? '표시 필터 (적용 중)'
                             : '표시 필터'
@@ -618,20 +826,24 @@ export default function Explorer() {
                       />
                     </Popover>
                     <MultiSelector
-                      label="세부 과목 선택"
+                      label="세부 과목·폴더 선택"
                       isLabelHidden
                       size="sm"
                       variant="secondary"
-                      placeholder="세부 과목: 전체"
-                      searchPlaceholder="과목 검색..."
-                      selectAllLabel="전체 과목 선택"
+                      placeholder={hasYears ? '세부 과목: 전체' : '카테고리·폴더: 전체'}
+                      searchPlaceholder="검색..."
+                      selectAllLabel="전체 선택"
                       hasSearch
                       hasSelectAll
                       hasClear
                       options={subjectOptions}
                       value={graphFilters.selectedSubjects}
                       onChange={vals => setGraphFilters(f => ({ ...f, selectedSubjects: vals }))}
-                      formatValue={items => (items.length ? `세부 과목 (${items.length})` : '세부 과목: 전체')}
+                      formatValue={items => (
+                        items.length
+                          ? `${hasYears ? '세부 과목' : '카테고리'} (${items.length})`
+                          : (hasYears ? '세부 과목: 전체' : '카테고리·폴더: 전체')
+                      )}
                       width={180}
                     />
                   </HStack>
@@ -641,6 +853,8 @@ export default function Explorer() {
                 <AskBar
                   ref={askBarRef}
                   wiki={wiki}
+                  selectedSubjects={effectiveAskSubjects}
+                  onSelectedSubjectsChange={handleAskSubjectsChange}
                   onOpen={openPage}
                   onDetail={handleDetail}
                   onClearDetail={clearDetail}
@@ -722,20 +936,20 @@ export default function Explorer() {
         isOpen={folderOpen}
         aria-label="위키 로컬 폴더 관리"
         onOpenChange={open => { if (!open && !folderBusy) setFolderOpen(false); }}
-        width={500}
+        width={540}
         padding={4}
         purpose="form"
       >
         <VStack gap={3}>
-          <Heading level={3}>위키 로컬 폴더 관리</Heading>
+          <Heading level={3}>위키 · 프로젝트 폴더 관리</Heading>
           <Text type="supporting" color="secondary">
-            마크다운(.md) 문서가 들어 있는 로컬 폴더를 선택하면, 해당 폴더를 기준으로 그래프·용어사전·RAG 색인을 자동으로 갱신합니다. 웹에서 문서를 추가하거나 삭제할 때도 이 폴더에 동기화됩니다.
+            각 폴더의 그래프·임베딩 색인은 독립 저장소에 보관되므로 앱 소스를 건드리지 않고 여러 프로젝트를 즉시 오갈 수 있습니다. 마크다운 파일과 하위 폴더 변경을 함께 추적합니다.
           </Text>
           <HStack gap={1.5} vAlign="end">
             <StackItem size="fill">
               <TextInput
                 label="위키 폴더 경로"
-                placeholder="로컬 위키 폴더 경로 (예: ./wiki)"
+                placeholder="로컬 위키 또는 프로젝트 문서 폴더 경로"
                 value={folderDraft}
                 onChange={setFolderDraft}
                 isDisabled={folderBusy}
@@ -751,23 +965,83 @@ export default function Explorer() {
             />
           </HStack>
           {folderMdCount !== null && (
-            <Text type="supporting" color="secondary">
-              감지된 마크다운 문서: {folderMdCount}개
-            </Text>
+            <VStack gap={0.5}>
+              <Text type="supporting" color="secondary">
+                추적 대상: 마크다운 문서 {folderMdCount}개 · 하위 폴더 {folderSubCount ?? 0}개
+              </Text>
+              {trackedFolders.length > 0 && (
+                <Text type="supporting" color="secondary" maxLines={2}>
+                  하위 폴더: {trackedFolders.slice(0, 8).join(', ')}{trackedFolders.length > 8 ? ` 외 ${trackedFolders.length - 8}개` : ''}
+                </Text>
+              )}
+            </VStack>
+          )}
+          {workspaces.length > 0 && (
+            <VStack gap={1}>
+              <Text weight="semibold">등록된 워크스페이스 ({workspaces.length})</Text>
+              <VStack gap={1}>
+                {workspaces.map(w => {
+                  const isActive = w.path === activeWorkspacePath;
+                  return (
+                    <HStack key={w.path} hAlign="between" vAlign="center" gap={1.5}>
+                      <StackItem size="fill" style={{ minWidth: 0 }}>
+                        <VStack gap={0}>
+                          <Text weight={isActive ? 'semibold' : 'normal'} maxLines={1}>
+                            {w.name}{isActive ? ' (현재)' : ''}{!w.exists ? ' · 폴더 없음' : w.cached ? ' · 캐시됨' : ''}
+                          </Text>
+                          <Text type="supporting" color="secondary" maxLines={1}>{w.path}</Text>
+                        </VStack>
+                      </StackItem>
+                      <HStack gap={1}>
+                        {!isActive && w.exists && (
+                          <Button
+                            label="전환"
+                            size="sm"
+                            variant="secondary"
+                            isDisabled={folderBusy}
+                            onClick={() => { void switchWorkspace(w.path, false); }}
+                          />
+                        )}
+                        {!isActive && (
+                          <IconButton
+                            label="목록에서 제거"
+                            tooltip="목록에서 제거 (로컬 파일 유지)"
+                            size="sm"
+                            variant="ghost"
+                            icon={<Icon icon={Trash2} size="sm" />}
+                            isDisabled={folderBusy}
+                            onClick={() => { void handleRemoveWorkspace(w.path); }}
+                          />
+                        )}
+                      </HStack>
+                    </HStack>
+                  );
+                })}
+              </VStack>
+            </VStack>
           )}
           {folderError && <Text type="supporting" color="accent">{folderError}</Text>}
-          <HStack gap={2} hAlign="between" vAlign="center">
-            <Button
-              label="기본 폴더로"
-              variant="ghost"
-              size="sm"
-              isDisabled={folderBusy || !defaultFolder || folderDraft === defaultFolder}
-              onClick={() => setFolderDraft(defaultFolder)}
-            />
+          <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
+            <HStack gap={1}>
+              <Button
+                label="기본 폴더로"
+                variant="ghost"
+                size="sm"
+                isDisabled={folderBusy || !defaultFolder || folderDraft === defaultFolder}
+                onClick={() => setFolderDraft(defaultFolder)}
+              />
+              <Button
+                label="전체 강제 재색인"
+                variant="ghost"
+                size="sm"
+                isDisabled={folderBusy || !folderDraft.trim()}
+                onClick={forceReindexDraft}
+              />
+            </HStack>
             <HStack gap={1.5}>
               <Button label="취소" variant="ghost" isDisabled={folderBusy} onClick={() => setFolderOpen(false)} />
               <Button
-                label={folderBusy ? '폴더 적용 및 재색인 중…' : '폴더 적용 및 재색인'}
+                label={folderBusy ? '적용 중…' : '폴더 적용'}
                 variant="primary"
                 isLoading={folderBusy}
                 isDisabled={!folderDraft.trim()}

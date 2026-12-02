@@ -31,12 +31,15 @@ if str(SCRIPT_DIR) not in sys.path:
 from workspace_util import (  # noqa: E402
     SIMILARITY_THRESHOLD,
     WORKSPACE_CONFIG,
+    compute_workspace_fingerprint,
     format_passage,
     format_query,
     get_active_wiki_dir,
     get_default_wiki_dir,
     get_embedding_model_name,
     get_workspace_cache_dir,
+    get_workspace_id,
+    get_workspace_store_dir,
     set_active_wiki_dir,
 )
 
@@ -479,16 +482,41 @@ def make_subject_id(label: str, semester: str = "") -> str:
 
 
 def ensure_subject(data: dict, subject_id: str, label: str = "", semester: str = "") -> dict:
-    """data['subjects']에 과목이 없으면 새로 등록하고 해당 과목 항목을 반환한다."""
+    """data['subjects']에 과목/카테고리가 없으면 새로 등록하고 해당 항목을 반환한다."""
     sid = subject_id.strip()
     for s in data["subjects"]:
         if s["id"] == sid:
             return s
-    resolved_sem = semester.strip() or (sid.split("_", 1)[0] if "_" in sid else "기타")
-    resolved_label = label.strip() or (sid.split("_", 1)[1].replace("_", " ") if "_" in sid else sid)
+    m_sem = re.match(r"^([12]-\d)_(.+)$", sid)
+    resolved_sem = semester.strip() or (m_sem.group(1) if m_sem else "기타")
+    resolved_label = label.strip() or (m_sem.group(2).replace("_", " ") if m_sem else sid.replace("_", " "))
     entry = {"id": sid, "label": resolved_label, "semester": resolved_sem, "pages": 0}
     data["subjects"].append(entry)
     return entry
+
+
+def _refresh_workspace_meta(data: dict, active_wiki: Path) -> dict:
+    """활성 위키 폴더의 최신 파일/폴더 지문(fingerprint)을 data['workspaceMeta']에 동기화한다."""
+    wiki_root = active_wiki.expanduser().resolve()
+    fp = compute_workspace_fingerprint(wiki_root)
+    return {
+        **data,
+        "workspaceMeta": {
+            "wikiDir": str(wiki_root),
+            "workspaceId": get_workspace_id(wiki_root),
+            "name": wiki_root.name or str(wiki_root),
+            **fp,
+        },
+    }
+
+
+def _save_workspace_data(data: dict, active_wiki: Path) -> Path:
+    """앱 소스(public/)를 건드리지 않고 워크스페이스 독립 저장소(index/workspaces/<hash>/data.json)에 저장한다."""
+    store_dir = get_workspace_store_dir(active_wiki)
+    store_dir.mkdir(parents=True, exist_ok=True)
+    out = store_dir / "data.json"
+    out.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    return out
 
 
 def commit_wiki_page(
@@ -510,30 +538,36 @@ def commit_wiki_page(
     wiki_path: Path | None = None,
     relayout: bool = True,
 ) -> tuple[dict, np.ndarray, list[dict], dict]:
-    """생성된 위키 문서를 디스크(wiki_uploads, public/data.json, public/bodies, index/)에 증분 반영한다.
-    file_text: 위키 파일에 쓸 전체 텍스트(frontmatter 포함). bodies·청크에는 markdown(본문)만 쓴다.
+    """생성된 위키 문서를 활성 위키 폴더와 워크스페이스 독립 저장소(index/workspaces/<hash>/)에 증분 반영한다.
+    file_text: 위키 파일에 쓸 전체 텍스트(frontmatter 포함). 청크에는 markdown(본문)만 쓴다.
     source=None: 기존 페이지 보강이므로 노드의 출처 표시(source/summaryFile)를 바꾸지 않는다."""
     # 1. 현재 선택된 활성 위키 폴더에 마크다운 저장 (PDF는 <제목>_자료요약.md 형식으로 트래킹)
     safe_name = re.sub(r'[\\/:*?"<>|]+', "_", page_id).strip() or "untitled"
     summary_filename = filename or (f"{safe_name}_자료요약.md" if source == "pdf" else f"{safe_name}.md")
     file_text = file_text or markdown
 
-    active_wiki = get_active_wiki_dir()
+    active_wiki = get_active_wiki_dir().expanduser().resolve()
     if wiki_path is not None:
-        saved_path = wiki_path
+        saved_path = wiki_path.expanduser().resolve()
         saved_path.parent.mkdir(parents=True, exist_ok=True)
         saved_path.write_text(file_text, encoding="utf-8")
     else:
         local_wiki_dir = active_wiki / kind
         local_wiki_dir.mkdir(parents=True, exist_ok=True)
-        saved_path = local_wiki_dir / summary_filename
+        saved_path = (local_wiki_dir / summary_filename).resolve()
         saved_path.write_text(file_text, encoding="utf-8")
+
+    try:
+        rel_path = saved_path.relative_to(active_wiki).as_posix()
+        rel_parent = saved_path.parent.relative_to(active_wiki).as_posix()
+        rel_parent = "" if rel_parent == "." else rel_parent
+    except ValueError:
+        rel_path = saved_path.name
+        rel_parent = kind
 
     # 2. 노드 추가 또는 갱신
     nodes: list[dict] = list(data["nodes"])
     by_id = {n["id"]: n for n in nodes}
-    bodies_dir = ROOT / "public" / "bodies"
-    bodies_dir.mkdir(parents=True, exist_ok=True)
 
     valid_subject_ids = {s["id"] for s in data["subjects"]}
     for s in subjects:
@@ -541,20 +575,18 @@ def commit_wiki_page(
             ensure_subject(data, s)
             valid_subject_ids.add(s)
     subjects = [s for s in subjects if s in valid_subject_ids]
-    years = {s[0] for s in subjects if s and s[0] in ("1", "2")}
+    years = {m.group(1) for s in subjects if (m := re.match(r"^([12])[-_]", s))}
     year = "both" if len(years) > 1 else (next(iter(years)) if years else "none")
     added_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
     if page_id in by_id:
         node = by_id[page_id]
-        body_idx = node.get("bodyIdx")
-        if body_idx is None:
-            body_idx = max((n.get("bodyIdx", -1) for n in nodes), default=-1) + 1
-            node["bodyIdx"] = body_idx
         node["title"] = title
         node["kind"] = kind
         node["subjects"] = subjects
         node["year"] = year
+        node["relPath"] = rel_path
+        node["folder"] = rel_parent
         if source:
             node["source"] = source
             node["summaryFile"] = summary_filename
@@ -562,7 +594,6 @@ def commit_wiki_page(
                 node["sourceFile"] = source_file
             node["addedAt"] = added_at
     else:
-        body_idx = max((n.get("bodyIdx", -1) for n in nodes), default=-1) + 1
         node = {
             "id": page_id,
             "kind": kind,
@@ -570,15 +601,14 @@ def commit_wiki_page(
             "subjects": subjects,
             "degree": 0,
             "year": year,
-            "bodyIdx": body_idx,
+            "relPath": rel_path,
+            "folder": rel_parent,
             **({"source": source, "summaryFile": summary_filename} if source else {}),
             **({"sourceFile": source_file} if source_file else {}),
             "addedAt": added_at,
         }
         nodes.append(node)
         by_id[page_id] = node
-
-    (bodies_dir / f"{body_idx}.md").write_text(markdown, encoding="utf-8")
 
     # 3. 위키링크 + 임베딩 연관 개념(RAG와 동일한 유사도 >= SIMILARITY_THRESHOLD)으로 그래프 엣지 생성
     edge_set = {tuple(sorted((e["source"], e["target"]))) for e in data["edges"]}
@@ -638,13 +668,36 @@ def commit_wiki_page(
         if a in subj_keys and b in subj_keys
     ]
 
-    updated_data = {
+    # 용어사전(words)도 함께 동기화해 새로 추가된 개념이 용어사전 탭에 즉시 보이게 한다
+    words: list[dict] = list(data.get("words", []))
+    first_def = next(
+        (l.strip() for l in markdown.splitlines() if l.strip() and not l.startswith("#")),
+        f"{title} 문서",
+    )[:180]
+    subj_label_map = {s["id"]: s["label"] for s in data["subjects"]}
+    courses_str = ", ".join(subj_label_map.get(s, s) for s in subjects)
+    word_entry = {
+        "id": page_id,
+        "def": first_def,
+        "courses": courses_str,
+        "mentions": node["degree"],
+        "pageHits": max(1, node["degree"]),
+        "keywords": [],
+    }
+    w_idx = next((idx for idx, w in enumerate(words) if w["id"] == page_id), None)
+    if w_idx is not None:
+        words[w_idx] = {**words[w_idx], "def": first_def, "courses": courses_str}
+    elif kind == "concepts":
+        words.append(word_entry)
+
+    updated_data = _refresh_workspace_meta({
         **data,
         "nodes": nodes,
         "edges": new_edges,
+        "words": words,
         "subjectLinks": subject_links,
-    }
-    (ROOT / "public" / "data.json").write_text(json.dumps(updated_data, ensure_ascii=False), encoding="utf-8")
+    }, active_wiki)
+    _save_workspace_data(updated_data, active_wiki)
 
     # 5. RAG 임베딩 색인 증분 갱신 (새 페이지 청크만 인코딩)
     new_chunks = chunks_from_markdown(page_id, title, markdown)
@@ -670,24 +723,38 @@ def commit_wiki_page(
     idx_dir.mkdir(exist_ok=True)
     np.save(idx_dir / "embeddings.npy", updated_emb)
     (idx_dir / "chunks.json").write_text(json.dumps(updated_chunks, ensure_ascii=False), encoding="utf-8")
-    # 현재 활성 위키 폴더의 독립 캐시에도 동기화해 폴더 전환 후 복귀 시 재임베딩 방지
-    cache_dir = get_workspace_cache_dir(get_active_wiki_dir())
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    np.save(cache_dir / "embeddings.npy", updated_emb)
-    (cache_dir / "chunks.json").write_text(json.dumps(updated_chunks, ensure_ascii=False), encoding="utf-8")
-    (cache_dir / "model_meta.json").write_text(
+    (idx_dir / "model_meta.json").write_text(
+        json.dumps({"model": MODEL_NAME, "dim": emb_dim}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    # 현재 활성 위키 폴더의 독립 저장소에도 동기화해 폴더 전환 후 복귀 시 재임베딩 방지
+    store_dir = get_workspace_store_dir(active_wiki)
+    store_dir.mkdir(parents=True, exist_ok=True)
+    np.save(store_dir / "embeddings.npy", updated_emb)
+    (store_dir / "chunks.json").write_text(json.dumps(updated_chunks, ensure_ascii=False), encoding="utf-8")
+    (store_dir / "model_meta.json").write_text(
         json.dumps({"model": MODEL_NAME, "dim": emb_dim}, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
 
-    # 새 노드의 실제 임베딩 2D 좌표(embPos)도 함께 갱신 (여러 페이지를 연속 반영할 땐 마지막에 한 번만)
-    if relayout:
-        try:
-            from project_embeddings import attach_embedding_layout
+    # 새 노드의 실제 임베딩 2D 좌표(embPos) 갱신:
+    # 20개 단위(20, 40, 60, ...) 도달 시 전체 t-SNE 재투영, 그 사이는 기존 좌표를 유지하고 새 노드만 증분 배치
+    reprojected = False
+    try:
+        from project_embeddings import (
+            attach_embedding_layout,
+            attach_node_incremental,
+            should_full_reproject,
+        )
+        positioned_count = sum(1 for n in updated_data["nodes"] if isinstance(n.get("embPos"), list))
+        if relayout and should_full_reproject(len(chunks), len(updated_chunks), positioned_count):
             attach_embedding_layout(updated_data, updated_chunks, updated_emb)
-            (ROOT / "public" / "data.json").write_text(json.dumps(updated_data, ensure_ascii=False), encoding="utf-8")
-        except Exception:
-            pass
+            reprojected = True
+        else:
+            attach_node_incremental(updated_data, updated_chunks, updated_emb, page_id)
+        _save_workspace_data(updated_data, active_wiki)
+    except Exception:
+        pass
 
     try:
         saved_display = str(saved_path.relative_to(ROOT))
@@ -700,6 +767,7 @@ def commit_wiki_page(
         "edgesAdded": edges_added,
         "chunksAdded": len(new_chunks),
         "savedPath": saved_display,
+        "reprojected": reprojected,
     }
     return updated_data, updated_emb, updated_chunks, summary
 
@@ -778,6 +846,183 @@ async def _chat(client: Any, model_name: str, system: str, user: str, json_mode:
     return (res.choices[0].message.content or "").strip()
 
 
+# ── 같은 개념 · 동음이의어 판정 ─────────────────────────────────────────────
+# 이름이 같거나 임베딩이 가까운 기존 개념을 후보로 고르고, LLM이 same / homonym / related로 판정한다.
+# 45건 실측(동음이의어 26 · 같은 개념 14 · 관련 5): 같은 개념 최저 0.627, 동음이의어 최고 0.583 → 후보 기준 0.62.
+JUDGE_SIM_THRESHOLD = 0.62
+MAX_JUDGE_CANDIDATES = 3
+
+CONCEPT_JUDGE_PROMPT = """너는 컴퓨터공학 개인 위키 사서다. 강의 PDF에서 뽑은 [새 개념]이 위키의 [기존 문서]와 어떤 관계인지 판정한다.
+- same: 같은 개념이다(이름 표기가 달라도). 기존 문서에 덧붙여 보강하면 된다.
+- homonym: 이름(용어)은 같거나 비슷하지만 가리키는 대상이 다른 동음이의어다. 합치면 안 된다.
+- related: 서로 다른 개념이지만 관련이 있다(상위·하위·연결). 합치지 않고 링크한다.
+shared_principle: same이 아닐 때, 두 개념이 같은 원리(예: 둘 다 LIFO로 쌓인다)를 공유하면 그 원리를 한 문장으로, 아니면 빈 문자열.
+JSON 하나만 출력: {"verdict": "same|homonym|related", "reason": "한 문장", "shared_principle": "한 문장 또는 빈 문자열"}"""
+
+
+def _norm_name(name: str) -> str:
+    """'힙 (Heap)', '깊이 우선 탐색', 'k-최근접 이웃'처럼 괄호·공백·기호만 다른 이름을 같게 본다."""
+    return re.sub(r"\([^)]*\)|[\s\-_·]+", "", name).lower()
+
+
+def concept_candidates(
+    name: str, notes: str, model: SentenceTransformer, emb: np.ndarray, chunks: list[dict], data: dict,
+) -> list[tuple[dict, float, str]]:
+    """판정할 기존 개념 후보: 이름이 같은 개념(항상) + 임베딩 유사도 >= JUDGE_SIM_THRESHOLD인 개념. (노드, 유사도, 본문 앞부분)"""
+    concepts = {n["id"]: n for n in data["nodes"] if n.get("kind") == "concepts"}
+    first: dict[str, int] = {}
+    for i, c in enumerate(chunks):
+        if c["page"] in concepts:
+            first.setdefault(c["page"], i)
+    if not first or emb.shape[0] == 0:
+        return []
+    with torch.inference_mode():
+        v = model.encode([format_passage(f"# {name}\n{notes}", MODEL_NAME)], normalize_embeddings=True)[0].astype(np.float32)
+    key = _norm_name(name)
+    out = []
+    for pid, i in first.items():
+        sim = float(emb[i] @ v)
+        same_name = key and key in (_norm_name(pid), _norm_name(concepts[pid]["title"]))
+        if same_name or sim >= JUDGE_SIM_THRESHOLD:
+            out.append((concepts[pid], sim, chunks[i]["text"][:1500], bool(same_name)))
+    out.sort(key=lambda x: (not x[3], -x[1]))
+    return [(n, s, t) for n, s, t, _ in out[:MAX_JUDGE_CANDIDATES]]
+
+
+async def judge_concept(client: Any, model_name: str, name: str, where: str, notes: str, page_id: str, page_text: str) -> dict:
+    """판정 실패 시에는 이름이 같으면 same(기존 동작), 아니면 related로 안전하게 처리한다."""
+    try:
+        raw = await _chat(
+            client, model_name, CONCEPT_JUDGE_PROMPT,
+            f"[새 개념] 이름: {name}" + (f" (과목: {where})" if where else "") + f"\n{notes[:1500]}\n\n[기존 문서: {page_id}]\n{page_text}",
+            json_mode=True,
+        )
+        j = json.loads(raw)
+        verdict = str(j.get("verdict", "")).strip().lower()
+        if verdict not in ("same", "homonym", "related"):
+            raise ValueError(verdict)
+        return {"verdict": verdict, "reason": str(j.get("reason", "")).strip(), "shared": str(j.get("shared_principle", "")).strip()}
+    except Exception:
+        return {"verdict": "same" if _norm_name(name) == _norm_name(page_id) else "related", "reason": "판정 실패로 이름 기준 처리", "shared": ""}
+
+
+def _subject_labels(data: dict, subjects: list[str]) -> str:
+    labels = {s["id"]: s["label"] for s in data.get("subjects", [])}
+    return ", ".join(labels.get(s, s.split("_", 1)[-1]) for s in subjects) or "기타"
+
+
+def _one_line(text: str, limit: int = 90) -> str:
+    """정의 한 줄: '## 1. 한 줄 정의' 다음 줄, 없으면 첫 본문 줄."""
+    lines = [l.strip() for l in text.splitlines()]
+    for i, l in enumerate(lines):
+        if l.startswith("## 1.") and i + 1 < len(lines):
+            nxt = next((x for x in lines[i + 1:] if x and not x.startswith("#")), "")
+            if nxt:
+                return nxt.lstrip("- ").replace("|", "/")[:limit]
+    body = next((l for l in lines if l and not l.startswith(("#", "---", "tags:", "courses:"))), "")
+    return body.lstrip("- ").replace("|", "/")[:limit]
+
+
+GLOSSARY_SKELETON = (
+    "# 용어사전\n\n## 1. 같은 말, 다른 뜻\n\n"
+    "## 2. 과목을 넘나드는 같은 원리\n\n| 원래 개념 (과목) | 다시 나오는 곳 (과목) | 연결 |\n|---|---|---|\n"
+)
+
+
+def glossary_path(wiki_root: Path) -> Path:
+    for p in (wiki_root / "용어사전.md", wiki_root / "wiki" / "용어사전.md"):
+        if p.exists():
+            return p
+    return wiki_root / "용어사전.md"
+
+
+def _section_bounds(text: str, prefix: str) -> tuple[int, int] | None:
+    m = re.search(rf"^## {re.escape(prefix)}.*$", text, re.M)
+    if not m:
+        return None
+    nxt = re.search(r"^## ", text[m.end():], re.M)
+    return m.start(), (m.end() + nxt.start()) if nxt else len(text)
+
+
+def _ensure_sections(text: str) -> str:
+    if _section_bounds(text, "1.") is None or _section_bounds(text, "2.") is None:
+        text = text.rstrip() + "\n\n" + GLOSSARY_SKELETON.split("\n", 2)[2] if text.strip() else GLOSSARY_SKELETON
+    return text
+
+
+def register_homonym(path: Path, term: str, senses: list[tuple[str, str, str]]) -> None:
+    """용어사전.md 1절에 동음이의어 뜻 행(어디서 | 뜻 | [[페이지]])을 추가한다. 같은 용어 블록이 있으면 그 표에 덧붙인다.
+    build_data가 이 표에서 homonyms를 다시 만들므로 전체 재빌드 뒤에도 남는다."""
+    text = _ensure_sections(path.read_text(encoding="utf-8") if path.exists() else "")
+    s1, e1 = _section_bounds(text, "1.")
+    sec = text[s1:e1]
+    key = _norm_name(term)
+    head = next((m for m in re.finditer(r"^### (.+)$", sec, re.M) if _norm_name(m.group(1).split("/")[0]) == key), None)
+    if head:
+        blk_end = re.search(r"^### |\Z", sec[head.end():], re.M)
+        blk = sec[head.end(): head.end() + (blk_end.start() if blk_end else len(sec) - head.end())]
+        new_rows = [f"| {w} | {m} | [[{p}]] |" for w, m, p in senses if f"[[{p}]]" not in blk]
+        if not new_rows:
+            return
+        table_lines = [m for m in re.finditer(r"^\|.*\|[ \t]*$", blk, re.M)]
+        at = head.end() + (table_lines[-1].end() if table_lines else 0)
+        sec = sec[:at] + "\n" + "\n".join(new_rows) + sec[at:]
+    else:
+        rows = "\n".join(f"| {w} | {m} | [[{p}]] |" for w, m, p in senses)
+        block = f"### {term}\n| 어디서 | 뜻 | 페이지 |\n|---|---|---|\n{rows}\n\n> 자동 등록: PDF 추가 때 이름은 같지만 가리키는 대상이 다르다고 판정됨\n\n"
+        sec = sec.rstrip() + "\n\n" + block
+    path.write_text(text[:s1] + sec + text[e1:], encoding="utf-8")
+
+
+def register_bridge(path: Path, from_cell: str, to_cell: str, why: str) -> None:
+    """용어사전.md 2절 표에 '과목을 넘나드는 같은 원리' 행을 추가한다(같은 두 페이지 쌍은 한 번만)."""
+    text = _ensure_sections(path.read_text(encoding="utf-8") if path.exists() else "")
+    s2, e2 = _section_bounds(text, "2.")
+    sec = text[s2:e2]
+    pages = set(LINK_RE.findall(from_cell + to_cell))
+    for line in sec.splitlines():
+        if line.startswith("|") and pages and pages <= set(LINK_RE.findall(line)):
+            return
+    row = f"| {from_cell} | {to_cell} | {why.replace('|', '/')} |"
+    rows = list(re.finditer(r"^\|.*\|[ \t]*$", sec, re.M))
+    if rows:
+        at = rows[-1].end()
+        sec = sec[:at] + "\n" + row + sec[at:]
+    else:
+        sec = sec.rstrip() + "\n\n| 원래 개념 (과목) | 다시 나오는 곳 (과목) | 연결 |\n|---|---|---|\n" + row + "\n\n"
+    path.write_text(text[:s2] + sec + text[e2:], encoding="utf-8")
+
+
+def _sync_glossary_into_data(data: dict, path: Path) -> None:
+    """방금 쓴 용어사전 표를 build_data와 같은 규칙으로 다시 읽어 data의 homonyms·bridges를 즉시 갱신한다."""
+    from build_data import links as _links  # 표 파싱 규칙을 build_data와 맞춘다
+    nodes = {n["id"] for n in data["nodes"]}
+    text = path.read_text(encoding="utf-8")
+
+    def rows(block: str) -> list[list[str]]:
+        out = []
+        for line in block.splitlines():
+            if line.startswith("|") and not re.match(r"^\|[-| ]+\|$", line):
+                out.append([c.strip() for c in re.split(r"(?<!\\)\|", line.strip())[1:-1]])
+        return out[1:]
+
+    b1, b2 = _section_bounds(text, "1."), _section_bounds(text, "2.")
+    homonyms = []
+    if b1:
+        for block in re.split(r"^### ", text[b1[0]:b1[1]], flags=re.M)[1:]:
+            head, _, rest = block.partition("\n")
+            note = " ".join(l[1:].strip() for l in rest.splitlines() if l.startswith(">"))
+            senses = [{"where": r[0], "meaning": r[1], "pages": [p for p in _links(r[2]) if p in nodes]} for r in rows(rest) if len(r) >= 3]
+            homonyms.append({"term": head.strip(), "note": note, "senses": senses})
+    bridges = []
+    if b2:
+        for r in rows(text[b2[0]:b2[1]]):
+            if len(r) >= 3:
+                bridges.append({"from": r[0], "to": r[1], "why": r[2],
+                                "fromPages": [p for p in _links(r[0]) if p in nodes], "toPages": [p for p in _links(r[1]) if p in nodes]})
+    data["homonyms"], data["bridges"] = homonyms, bridges
+
+
 async def ingest_pdf_concepts_async(
     *,
     filename: str,
@@ -795,11 +1040,6 @@ async def ingest_pdf_concepts_async(
     반환: (data, emb, chunks, 반영된 페이지 목록, 참고 메모). 개념을 못 뽑으면 페이지 목록이 빈다."""
     notes_out: list[str] = []
     all_ids = {n["id"] for n in data["nodes"]}
-    concept_by_name: dict[str, dict] = {}
-    for n in data["nodes"]:
-        if n["kind"] == "concepts":
-            concept_by_name[n["id"].lower()] = n
-            concept_by_name.setdefault(n["title"].lower(), n)
     existing_names = ", ".join(sorted(n["id"] for n in data["nodes"] if n["kind"] == "concepts"))
 
     # 1. 전체 구간에서 핵심 개념 추출 후 이름 기준 병합
@@ -829,24 +1069,44 @@ async def ingest_pdf_concepts_async(
     if len(merged) > MAX_CONCEPTS_PER_PDF:
         notes_out.append(f"개념 {len(merged)}개 중 앞의 {MAX_CONCEPTS_PER_PDF}개만 반영했습니다.")
 
-    # 2. 개념별로 보강 또는 생성 → 커밋 (t-SNE 재배치는 마지막 한 번만)
+    # 2. 개념별로 보강 또는 생성 → 커밋 (개별 추가는 증분 배치, 20개 단위 도달 시 배치 끝에서 전체 t-SNE 1회 재투영)
     pages: list[dict] = []
+    initial_chunk_count = len(chunks)
     today = datetime.now().strftime("%Y-%m-%d")
     wiki_root = get_active_wiki_dir()
+    gloss = glossary_path(wiki_root)
+    glossary_changed = False
+    where_new = _subject_labels(data, [subject] if subject else [])
     for ci, c in enumerate(concepts):
         notes = "\n".join(c["notes"])
-        existing = concept_by_name.get(c["name"].lower())
+        existing = None
+        judged: list[tuple[dict, dict]] = []  # (기존 노드, 판정) — same이 아닌 것만
         try:
+            # 이름이 같다고 바로 합치지 않는다: 후보마다 LLM이 같은 개념 / 동음이의어 / 관련 개념을 판정한다
+            for node, sim, text in await asyncio.to_thread(concept_candidates, c["name"], notes, model, emb, chunks, data):
+                j = await judge_concept(client, model_name, c["name"], where_new, notes, node["id"], text)
+                if j["verdict"] == "same":
+                    existing = node
+                    break
+                judged.append((node, {**j, "sim": sim}))
             related, inferred = await asyncio.to_thread(
                 find_related_concepts, f"{c['name']}\n{notes}", c["name"], model, emb, chunks, data
             )
+            known = {r["id"] for r in related}
+            for node, j in judged:  # 동음이의어·관련으로 판정된 문서는 링크 후보에 꼭 넣는다
+                if node["id"] not in known:
+                    related.append({"id": node["id"], "title": node["title"], "kind": "concepts", "subjects": node.get("subjects", []),
+                                    "score": round(j["sim"], 3), "rank_score": j["sim"], "via": f"판정: {j['verdict']}", "snippet": ""})
             if existing:
                 page_id = existing["id"]
                 related = [r for r in related if r["id"] != page_id]
-                path = next(wiki_root.rglob(f"{page_id}.md"), None) if wiki_root.exists() else None
-                if path is not None:
-                    old_text = path.read_text(encoding="utf-8")
-                elif existing.get("bodyIdx") is not None:
+                rel_p = existing.get("relPath")
+                path = (wiki_root / rel_p) if (rel_p and (wiki_root / rel_p).is_file()) else None
+                if path is None and wiki_root.exists():
+                    path = next(wiki_root.rglob(f"{page_id}.md"), None)
+                if path is not None and path.is_file():
+                    old_text = path.read_text(encoding="utf-8", errors="replace")
+                elif existing.get("bodyIdx") is not None and (ROOT / "public" / "bodies" / f"{existing['bodyIdx']}.md").is_file():
                     old_text = (ROOT / "public" / "bodies" / f"{existing['bodyIdx']}.md").read_text(encoding="utf-8")
                 else:
                     old_text = f"# {existing['title']}\n"
@@ -865,7 +1125,13 @@ async def ingest_pdf_concepts_async(
                 title = existing["title"]
                 commit_kw = dict(source=None, wiki_path=path, filename=f"{path.stem}.md" if path else None)
             else:
-                page_id = c["name"] if c["name"] not in all_ids else f"{c['name']} (개념)"
+                homonym_of = [(n, j) for n, j in judged if _norm_name(n["id"]) == _norm_name(c["name"]) or _norm_name(n["title"]) == _norm_name(c["name"])]
+                if homonym_of or c["name"] in all_ids:  # 같은 이름 다른 뜻: 기존 문서를 건드리지 않고 '이름 (과목)' 문서로 만든다
+                    page_id = f"{c['name']} ({where_new})"
+                    if page_id in all_ids:
+                        page_id = f"{c['name']} ({where_new} {today})"
+                else:
+                    page_id = c["name"]
                 md, ok, note = await generate_wiki_markdown_async(c["name"], filename, notes, related, client, model_name)
                 if note:
                     notes_out.append(f"{c['name']}: {note}")
@@ -896,12 +1162,26 @@ async def ingest_pdf_concepts_async(
                 chunks=chunks,
                 emb=emb,
                 source_file=filename,
-                relayout=ci == len(concepts) - 1,
+                relayout=False,
                 **commit_kw,
             )
             all_ids.add(page_id)
+            # 같은 이름의 다른 뜻 문서가 있었다면, 새 문서로 만들었든 다른 이름 문서(예: 스택 → 메모리 영역)에 보강했든 동음이의어로 남긴다
+            for node, j in judged:
+                if _norm_name(node["id"]) == _norm_name(c["name"]) or _norm_name(node["title"]) == _norm_name(c["name"]):
+                    term = node["title"] if "(" in node["title"] else c["name"]
+                    register_homonym(gloss, term, [
+                        (_subject_labels(data, node.get("subjects", [])), _one_line(next((x["text"] for x in chunks if x["page"] == node["id"]), node["title"])), node["id"]),
+                        (where_new, _one_line(body) or notes.splitlines()[0].lstrip("- ")[:90], page_id),
+                    ])
+                    glossary_changed = True
+                if j["shared"] and set(node.get("subjects", [])) != set(subjects):
+                    register_bridge(gloss, f"[[{node['id']}]] ({_subject_labels(data, node.get('subjects', []))})",
+                                    f"[[{page_id}]] ({where_new})", j["shared"])
+                    glossary_changed = True
             pages.append({
                 **summary,
+                "judgments": [{"id": n["id"], "verdict": j["verdict"], "reason": j["reason"]} for n, j in judged],
                 "augmented": bool(existing),
                 "markdown": body,
                 "related": [{k: r[k] for k in ("id", "title", "score", "via")} for r in related[:6]],
@@ -909,12 +1189,22 @@ async def ingest_pdf_concepts_async(
         except Exception as e:
             notes_out.append(f"{c['name']} 반영 실패({e})")
 
-    if pages and len(pages) != len(concepts):
-        # 마지막 개념이 실패했으면 재배치가 안 됐으므로 한 번 더 수행
+    if glossary_changed:
         try:
-            from project_embeddings import attach_embedding_layout
-            attach_embedding_layout(data, chunks, emb)
-            (ROOT / "public" / "data.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            _sync_glossary_into_data(data, gloss)
+            _save_workspace_data(data, wiki_root)
+            notes_out.append(f"용어사전.md에 동음이의어·과목 연결을 자동 등록했습니다 ({gloss.name})")
+        except Exception as e:
+            notes_out.append(f"용어사전 동기화 실패({e})")
+
+    if pages:
+        try:
+            from project_embeddings import attach_embedding_layout, should_full_reproject
+            positioned_count = sum(1 for n in data["nodes"] if isinstance(n.get("embPos"), list))
+            if should_full_reproject(initial_chunk_count, len(chunks), positioned_count):
+                attach_embedding_layout(data, chunks, emb)
+                _save_workspace_data(data, wiki_root)
+                notes_out.append(f"문서 {len(chunks)}개 도달: 전체 2D 임베딩 공간 재투영 완료")
         except Exception:
             pass
     return data, emb, chunks, pages, notes_out
@@ -927,8 +1217,8 @@ def delete_wiki_page(
     chunks: list[dict],
     emb: np.ndarray,
 ) -> tuple[dict, np.ndarray, list[dict], dict]:
-    """위키 페이지를 그래프(public/data.json + public/bodies), RAG 색인(index/),
-    그리고 로컬 마크다운 파일(wiki_uploads/ 및 ~/Documents/study-wiki/wiki/)에서 함께 삭제한다."""
+    """위키 페이지를 워크스페이스 저장소(index/workspaces/<hash>/), RAG 색인,
+    그리고 활성 위키 폴더의 로컬 마크다운 파일에서 함께 삭제한다."""
     nodes: list[dict] = list(data["nodes"])
     target = next((n for n in nodes if n["id"] == page_id), None)
     if target is None:
@@ -940,7 +1230,30 @@ def delete_wiki_page(
     if target.get("summaryFile"):
         candidate_names.add(str(target["summaryFile"]))
 
-    # 1. 로컬 마크다운 파일 삭제 (프로젝트 내 wiki_uploads/ + 로컬 study-wiki/wiki/)
+    # 1. 로컬 마크다운 파일 삭제 (relPath 우선 + 활성 위키 폴더 내 후보 탐색)
+    local_wiki_root = get_active_wiki_dir().expanduser().resolve()
+    if local_wiki_root.exists():
+        rel_p = target.get("relPath")
+        if rel_p:
+            exact = (local_wiki_root / rel_p).resolve()
+            if exact.is_relative_to(local_wiki_root) and exact.is_file():
+                exact.unlink()
+                deleted_files.append(str(exact))
+
+        if not deleted_files:
+            kind_dir = target.get("kind", "")
+            search_dirs = [local_wiki_root / kind_dir] if kind_dir else []
+            search_dirs.append(local_wiki_root)
+            search_dirs.extend(d for d in local_wiki_root.rglob("*") if d.is_dir() and d not in search_dirs)
+            for d in search_dirs:
+                if not d.exists():
+                    continue
+                for name in candidate_names:
+                    p = (d / name).resolve()
+                    if p.is_relative_to(local_wiki_root) and p.is_file():
+                        p.unlink()
+                        deleted_files.append(str(p))
+
     uploads_dir = (ROOT / "wiki_uploads").resolve()
     if uploads_dir.exists():
         for name in candidate_names:
@@ -949,29 +1262,7 @@ def delete_wiki_page(
                 p.unlink()
                 deleted_files.append(str(p.relative_to(ROOT)))
 
-    local_wiki_root = get_active_wiki_dir().resolve()
-    if local_wiki_root.exists():
-        kind_dir = target.get("kind", "")
-        search_dirs = [local_wiki_root / kind_dir] if kind_dir else []
-        search_dirs.extend(d for d in local_wiki_root.iterdir() if d.is_dir() and d not in search_dirs)
-        for d in search_dirs:
-            if not d.exists():
-                continue
-            for name in candidate_names:
-                p = (d / name).resolve()
-                if p.is_relative_to(local_wiki_root) and p.is_file():
-                    p.unlink()
-                    deleted_files.append(str(p))
-
-    # 2. public/bodies/<bodyIdx>.md 삭제
-    body_idx = target.get("bodyIdx")
-    if body_idx is not None:
-        body_path = ROOT / "public" / "bodies" / f"{body_idx}.md"
-        if body_path.is_file():
-            body_path.unlink()
-            deleted_files.append(str(body_path.relative_to(ROOT)))
-
-    # 3. data.json 노드·엣지·임베딩엣지·용어사전 갱신
+    # 2. data.json 노드·엣지·임베딩엣지·용어사전 갱신
     new_nodes = [n for n in nodes if n["id"] != page_id]
     by_id = {n["id"]: n for n in new_nodes}
     new_edges = [e for e in data["edges"] if e["source"] != page_id and e["target"] != page_id]
@@ -1022,7 +1313,7 @@ def delete_wiki_page(
         if a in subj_keys and b in subj_keys
     ]
 
-    updated_data = {
+    updated_data = _refresh_workspace_meta({
         **data,
         "nodes": new_nodes,
         "edges": new_edges,
@@ -1030,8 +1321,8 @@ def delete_wiki_page(
         "words": new_words,
         "subjects": new_subjects,
         "subjectLinks": subject_links,
-    }
-    (ROOT / "public" / "data.json").write_text(json.dumps(updated_data, ensure_ascii=False), encoding="utf-8")
+    }, local_wiki_root)
+    _save_workspace_data(updated_data, local_wiki_root)
 
     # 5. RAG 임베딩 색인에서 해당 페이지 청크 제거
     keep_idx = [i for i, c in enumerate(chunks) if c["page"] != page_id]
@@ -1047,12 +1338,15 @@ def delete_wiki_page(
     idx_dir.mkdir(exist_ok=True)
     np.save(idx_dir / "embeddings.npy", updated_emb)
     (idx_dir / "chunks.json").write_text(json.dumps(updated_chunks, ensure_ascii=False), encoding="utf-8")
-    # 현재 활성 위키 폴더의 독립 캐시에도 동기화해 폴더 전환 후 복귀 시 재임베딩 방지
-    cache_dir = get_workspace_cache_dir(get_active_wiki_dir())
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    np.save(cache_dir / "embeddings.npy", updated_emb)
-    (cache_dir / "chunks.json").write_text(json.dumps(updated_chunks, ensure_ascii=False), encoding="utf-8")
-    (cache_dir / "model_meta.json").write_text(
+    (idx_dir / "model_meta.json").write_text(
+        json.dumps({"model": MODEL_NAME, "dim": emb_dim}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    store_dir = get_workspace_store_dir(local_wiki_root)
+    store_dir.mkdir(parents=True, exist_ok=True)
+    np.save(store_dir / "embeddings.npy", updated_emb)
+    (store_dir / "chunks.json").write_text(json.dumps(updated_chunks, ensure_ascii=False), encoding="utf-8")
+    (store_dir / "model_meta.json").write_text(
         json.dumps({"model": MODEL_NAME, "dim": emb_dim}, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
@@ -1085,9 +1379,13 @@ def ingest_pdf_cli():
 
     device = select_device()
     model = SentenceTransformer(MODEL_NAME, device=device)
-    emb = np.ascontiguousarray(np.load(ROOT / "index/embeddings.npy"), dtype=np.float32)
-    chunks = json.loads((ROOT / "index/chunks.json").read_text(encoding="utf-8"))
-    data = json.loads((ROOT / "public/data.json").read_text(encoding="utf-8"))
+    store_dir = get_workspace_store_dir(get_active_wiki_dir())
+    emb_path = store_dir / "embeddings.npy" if (store_dir / "embeddings.npy").is_file() else ROOT / "index/embeddings.npy"
+    chunks_path = store_dir / "chunks.json" if (store_dir / "chunks.json").is_file() else ROOT / "index/chunks.json"
+    data_path = store_dir / "data.json" if (store_dir / "data.json").is_file() else ROOT / "public/data.json"
+    emb = np.ascontiguousarray(np.load(emb_path), dtype=np.float32)
+    chunks = json.loads(chunks_path.read_text(encoding="utf-8"))
+    data = json.loads(data_path.read_text(encoding="utf-8"))
 
     related, inferred_subjects = find_related_concepts(pdf_text, title_hint, model, emb, chunks, data)
     subjects = [args.subject] if args.subject else inferred_subjects

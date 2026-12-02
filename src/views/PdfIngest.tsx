@@ -58,7 +58,9 @@ export default function PdfIngestPanel({
   const [subject, setSubject] = useState<string | null>(null);
   const [addingSubject, setAddingSubject] = useState(false);
   const [newSubjectLabel, setNewSubjectLabel] = useState('');
-  const [newSubjectSemester, setNewSubjectSemester] = useState<string>('2-2');
+  const [newSubjectSemester, setNewSubjectSemester] = useState<string>(() => (
+    wiki.subjects.some(s => s.semester && s.semester !== '기타') ? '2-2' : '기타'
+  ));
   const [creatingSubject, setCreatingSubject] = useState(false);
   const [kind, setKind] = useState<string>('concepts');
   const [busy, setBusy] = useState(false);
@@ -68,9 +70,15 @@ export default function PdfIngestPanel({
 
   useEffect(() => {
     setSubjects(wiki.subjects);
+    if (!wiki.subjects.some(s => s.semester && s.semester !== '기타')) {
+      setNewSubjectSemester('기타');
+    }
   }, [wiki.subjects]);
 
-  const subjectOptions = subjects.map(s => ({value: s.id, label: `${s.label} (${s.semester})`}));
+  const subjectOptions = subjects.map(s => ({
+    value: s.id,
+    label: s.semester && s.semester !== '기타' ? `${s.label} (${s.semester})` : s.label,
+  }));
 
   const handleCreateSubject = async () => {
     const label = newSubjectLabel.trim();

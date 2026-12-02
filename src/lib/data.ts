@@ -6,6 +6,8 @@ export type WikiNode = {
   degree: number;
   year: '1' | '2' | 'both' | 'none';
   bodyIdx?: number;
+  relPath?: string;
+  folder?: string;
   embPos?: [number, number];
   source?: 'pdf' | 'query';
   sourceFile?: string;
@@ -18,6 +20,24 @@ export type Bridge = { from: string; to: string; why: string; fromPages: string[
 export type Word = { id: string; def: string; courses: string; mentions?: number; pageHits?: number; keywords?: string[] };
 export type Subject = { id: string; label: string; semester: string; pages: number };
 export type SubjectLink = { source: string; target: string; concepts: string[]; crossLinks: number };
+export type WorkspaceEntry = {
+  id: string;
+  name: string;
+  path: string;
+  exists: boolean;
+  cached: boolean;
+  lastOpened?: string;
+};
+export type WorkspaceMeta = {
+  wikiDir: string;
+  workspaceId: string;
+  name?: string;
+  fingerprint?: string;
+  mdCount?: number;
+  folderCount?: number;
+  folders?: string[];
+  isStale?: boolean;
+};
 export type WikiData = {
   nodes: WikiNode[];
   edges: { source: string; target: string }[];
@@ -28,6 +48,7 @@ export type WikiData = {
   words: Word[];
   subjects: Subject[];
   subjectLinks: SubjectLink[];
+  workspaceMeta?: WorkspaceMeta;
 };
 
 export type Wiki = WikiData & { byId: Map<string, WikiNode>; subjectLabel: (id: string) => string };
@@ -45,33 +66,69 @@ export function getCachedBody(wiki: Wiki, id: string): string | undefined {
   return undefined;
 }
 
-/** 위키 본문은 초기 로딩에서 분리해 페이지 클릭 시 온디맨드로 불러오고 메모리에 캐싱한다 */
+/** 위키 본문은 FastAPI(/api/wiki/body)에서 원본 마크다운을 직접 읽고, 오프라인일 때만 /bodies/*.md로 폴백한다 */
 export function loadBody(wiki: Wiki, id: string): Promise<string> {
   const cached = getCachedBody(wiki, id);
   if (cached !== undefined) return Promise.resolve(cached);
   const inflight = bodyInflight.get(id);
   if (inflight) return inflight;
+
   const idx = wiki.byId.get(id)?.bodyIdx;
-  if (idx === undefined) return Promise.resolve('');
-  const p = fetch(`/bodies/${idx}.md`)
-    .then(r => (r.ok ? r.text() : ''))
-    .then(text => {
-      bodyCache.set(id, text);
-      bodyInflight.delete(id);
-      return text;
-    })
-    .catch(() => {
-      bodyInflight.delete(id);
-      return '';
-    });
+  const p = (async () => {
+    try {
+      const apiRes = await fetch(`/api/wiki/body?id=${encodeURIComponent(id)}`, { cache: 'no-store' });
+      if (apiRes.ok) {
+        const text = await apiRes.text();
+        bodyCache.set(id, text);
+        return text;
+      }
+    } catch {
+      // 서버 미실행 시 정적 폴백으로 진행
+    }
+    if (idx !== undefined) {
+      try {
+        const staticRes = await fetch(`/bodies/${idx}.md`);
+        if (staticRes.ok) {
+          const text = await staticRes.text();
+          bodyCache.set(id, text);
+          return text;
+        }
+      } catch {
+        // 무시
+      }
+    }
+    return '';
+  })().finally(() => {
+    bodyInflight.delete(id);
+  });
+
   bodyInflight.set(id, p);
   return p;
 }
 
 export async function loadWiki(bust = false): Promise<Wiki> {
-  const url = bust ? `/data.json?t=${Date.now()}` : '/data.json';
-  const data: WikiData = await (await fetch(url, bust ? { cache: 'no-store' } : undefined)).json();
-  if (bust) bodyCache.clear();
+  if (bust) {
+    bodyCache.clear();
+    bodyInflight.clear();
+  }
+  let data: WikiData | null = null;
+  try {
+    const apiRes = await fetch('/api/wiki/data', { cache: 'no-store' });
+    if (apiRes.ok) {
+      const parsed = (await apiRes.json()) as WikiData;
+      if (parsed && Array.isArray(parsed.nodes)) {
+        data = parsed;
+      }
+    }
+  } catch {
+    // 로컬 RAG 서버 미실행 시 정적 /data.json 폴백
+  }
+  if (!data) {
+    const url = bust ? `/data.json?t=${Date.now()}` : '/data.json';
+    const res = await fetch(url, bust ? { cache: 'no-store' } : undefined);
+    if (!res.ok) throw new Error(`데이터 로드 실패 (${res.status})`);
+    data = (await res.json()) as WikiData;
+  }
   const byId = new Map(data.nodes.map(n => [n.id, n]));
   const subjById = new Map(data.subjects.map(s => [s.id, s]));
   return { ...data, byId, subjectLabel: id => subjById.get(id)?.label ?? id };
@@ -92,6 +149,7 @@ export const COLOR = {
   edgeStrong: 'var(--color-border-emphasized)',
 };
 export const YEAR_COLOR = { '1': COLOR.c1, '2': COLOR.c2, both: COLOR.c3, none: COLOR.neutral };
+export const CATEGORY_PALETTE = [COLOR.c1, COLOR.c2, COLOR.c3] as const;
 
 /** [[페이지#제목|별칭]] → Markdown 링크 [별칭](#wiki=페이지). 위키에 없는 페이지는 글자만 남긴다. */
 export function wikiToMarkdown(text: string, byId: Map<string, WikiNode>): string {

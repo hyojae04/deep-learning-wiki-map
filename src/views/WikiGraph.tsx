@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import * as d3 from 'd3';
-import { COLOR, YEAR_COLOR, type Wiki, type WikiNode } from '../lib/data';
+import { CATEGORY_PALETTE, COLOR, YEAR_COLOR, type Wiki, type WikiNode } from '../lib/data';
 import { useSizeRef, useZoom } from '../lib/useZoom';
 import type { RagHit } from './AskBar';
 import { findBest, type ViewProps } from './types';
@@ -80,7 +80,7 @@ function computeSubjectLayout(wiki: Wiki): WikiLayout {
   return result;
 }
 
-/** 실제 384차원 multilingual-e5-small 임베딩의 2D 코사인 t-SNE 좌표로 배치한다 */
+/** 실제 1,024차원 nlpai-lab/KURE-v1 임베딩의 2D 코사인 t-SNE 좌표로 배치한다 */
 function computeEmbeddingLayout(wiki: Wiki): WikiLayout {
   const cached = embeddingLayoutCache.get(wiki);
   if (cached) return cached;
@@ -234,14 +234,28 @@ const WikiGraph = memo(function WikiGraph({
     }
   }, [ragHits, nodes, zoom, sizeRef]);
 
+  const hasYears = useMemo(
+    () => nodes.some(n => n.year === '1' || n.year === '2'),
+    [nodes],
+  );
+  const subjectColorMap = useMemo(() => {
+    const m = new Map<string, string>();
+    wiki.subjects.forEach((s, idx) => {
+      m.set(s.id, CATEGORY_PALETTE[idx % CATEGORY_PALETTE.length]);
+    });
+    return m;
+  }, [wiki.subjects]);
+
   const visibleNodes = useMemo(() => {
     const filtered = nodes.filter(d => {
       if (ragHitMap.has(d.id)) return true;
       const kindOk = d.kind === 'concepts' ? filters.showConcepts : filters.showCourses;
       if (!kindOk) return false;
-      if (d.year === '1' && !filters.showYear1) return false;
-      if (d.year === '2' && !filters.showYear2) return false;
-      if (d.year !== '1' && d.year !== '2' && !filters.showBoth) return false;
+      if (hasYears) {
+        if (d.year === '1' && !filters.showYear1) return false;
+        if (d.year === '2' && !filters.showYear2) return false;
+        if (d.year !== '1' && d.year !== '2' && !filters.showBoth) return false;
+      }
       if (filters.onlyHomonyms && !homonymTermsByNode.has(d.id)) return false;
       if (selectedSubjectSet && !d.subjects.some(s => selectedSubjectSet.has(s))) return false;
       return true;
@@ -249,7 +263,7 @@ const WikiGraph = memo(function WikiGraph({
     if (!hasRagHits) return filtered;
     // RAG hit 노드를 맨 위에 그려 노란색 포커스와 라벨이 가려지지 않게 한다
     return filtered.sort((a, b) => Number(ragHitMap.has(a.id)) - Number(ragHitMap.has(b.id)));
-  }, [nodes, filters, selectedSubjectSet, homonymTermsByNode, ragHitMap, hasRagHits]);
+  }, [nodes, filters, hasYears, selectedSubjectSet, homonymTermsByNode, ragHitMap, hasRagHits]);
 
   const visibleClusters = useMemo(
     () => (selectedSubjectSet ? clusters.filter(c => selectedSubjectSet.has(c.id)) : clusters),
@@ -332,7 +346,8 @@ const WikiGraph = memo(function WikiGraph({
             const isPdf = d.source === 'pdf';
             const homTerms = homonymTermsByNode.get(d.id);
             const ragHit = ragHitMap.get(d.id);
-            const color = isPdf ? COLOR.pdf : YEAR_COLOR[d.year];
+            const catColor = d.subjects.length ? (subjectColorMap.get(d.subjects[0]) ?? COLOR.c1) : COLOR.neutral;
+            const color = isPdf ? COLOR.pdf : (hasYears ? (YEAR_COLOR[d.year] ?? COLOR.neutral) : catColor);
             const on = lit(d);
             const alpha = on ? 1 : hasRagHits ? 0.16 : 0.22;
             const isActive = d.id === active;

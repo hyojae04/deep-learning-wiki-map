@@ -1,4 +1,4 @@
-import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useRef, useState, type ReactNode } from 'react';
+import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@astryxdesign/core/Button';
 import { ChatComposer } from '@astryxdesign/core/Chat';
 import { Divider } from '@astryxdesign/core/Divider';
@@ -6,6 +6,8 @@ import { Heading } from '@astryxdesign/core/Heading';
 import { HStack } from '@astryxdesign/core/HStack';
 import { Link } from '@astryxdesign/core/Link';
 import { Markdown } from '@astryxdesign/core/Markdown';
+import { MultiSelector } from '@astryxdesign/core/MultiSelector';
+import { StackItem } from '@astryxdesign/core/Stack';
 import { Table, pixel } from '@astryxdesign/core/Table';
 import { Text } from '@astryxdesign/core/Text';
 import { VStack } from '@astryxdesign/core/VStack';
@@ -22,16 +24,22 @@ type RagTurn = {
   answer: string | null;
   note?: string;
   model?: string;
+  subjects?: string[];
   sources: Source[];
   streaming?: boolean;
   missingInWiki?: boolean;
 };
 
-const SESSION_KEY = 'wiki_rag_session_v1';
+const LEGACY_SESSION_KEY = 'wiki_rag_session_v1';
 
-function loadSavedTurns(): RagTurn[] {
+function sessionKeyFor(workspaceId?: string): string {
+  return workspaceId ? `${LEGACY_SESSION_KEY}:${workspaceId}` : LEGACY_SESSION_KEY;
+}
+
+function loadSavedTurns(workspaceId?: string): RagTurn[] {
   try {
-    const raw = localStorage.getItem(SESSION_KEY);
+    const key = sessionKeyFor(workspaceId);
+    const raw = localStorage.getItem(key) ?? (!workspaceId ? localStorage.getItem(LEGACY_SESSION_KEY) : null);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -41,11 +49,12 @@ function loadSavedTurns(): RagTurn[] {
   }
 }
 
-function saveTurns(turns: RagTurn[]) {
+function saveTurns(turns: RagTurn[], workspaceId?: string) {
   try {
+    const key = sessionKeyFor(workspaceId);
     const clean = turns.map(t => ({ ...t, streaming: false }));
-    if (clean.length) localStorage.setItem(SESSION_KEY, JSON.stringify(clean));
-    else localStorage.removeItem(SESSION_KEY);
+    if (clean.length) localStorage.setItem(key, JSON.stringify(clean));
+    else localStorage.removeItem(key);
   } catch {
     // localStorage 사용 불가 환경 무시
   }
@@ -96,7 +105,10 @@ function SessionPanel({
           <VStack key={turn.id} gap={2}>
             {revIdx > 0 && <Divider />}
             <Text type="supporting" color="secondary">
-              Q{turnNum}{turn.model ? ` · ${turn.model}` : ''}{turn.streaming ? ' · 생성 중…' : ''}
+              Q{turnNum}
+              {turn.subjects?.length ? ` · 범위: ${turn.subjects.map(wiki.subjectLabel).join(', ')}` : ''}
+              {turn.model ? ` · ${turn.model}` : ''}
+              {turn.streaming ? ' · 생성 중…' : ''}
             </Text>
             <Heading level={3}>{turn.question}</Heading>
             {hitDocs.length > 0 && (
@@ -158,9 +170,11 @@ function SessionPanel({
   );
 }
 
-/** 화면 아래 RAG 질문창: 멀티턴 세션 유지(sessionStorage + 대화 히스토리 전달) + SSE 스트리밍 */
+/** 화면 아래 RAG 질문창: 멀티턴 세션 유지(localStorage + 과목 범위 필터) + SSE 스트리밍 */
 const AskBar = memo(forwardRef<AskBarHandle, {
   wiki: Wiki;
+  selectedSubjects?: string[];
+  onSelectedSubjectsChange?: (subjects: string[]) => void;
   onDetail: (n: ReactNode, key?: string) => void;
   onClearDetail?: () => void;
   onOpen: (id: string) => void;
@@ -168,6 +182,8 @@ const AskBar = memo(forwardRef<AskBarHandle, {
   onSessionCount?: (count: number) => void;
 }>(function AskBar({
   wiki,
+  selectedSubjects: controlledSubjects,
+  onSelectedSubjectsChange,
   onDetail,
   onClearDetail,
   onOpen,
@@ -175,13 +191,37 @@ const AskBar = memo(forwardRef<AskBarHandle, {
   onSessionCount,
 }, ref) {
   const [draft, setDraft] = useState('');
+  const [internalSubjects, setInternalSubjects] = useState<string[]>([]);
+  const selectedSubjects = controlledSubjects ?? internalSubjects;
+  const setSelectedSubjects = onSelectedSubjectsChange ?? setInternalSubjects;
+  const selectedSubjectsRef = useRef<string[]>(selectedSubjects);
+  selectedSubjectsRef.current = selectedSubjects;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const turnsRef = useRef<RagTurn[]>(loadSavedTurns());
+  const workspaceId = wiki.workspaceMeta?.workspaceId;
+  const turnsRef = useRef<RagTurn[]>(loadSavedTurns(workspaceId));
+
+  const subjectOptions = useMemo(
+    () => wiki.subjects.map(s => ({
+      value: s.id,
+      label: s.semester && s.semester !== '기타' ? `${s.label} (${s.semester})` : s.label,
+    })),
+    [wiki.subjects],
+  );
+
+  // 워크스페이스 변경 시 존재하지 않는 과목 선택값 정리
+  useEffect(() => {
+    if (controlledSubjects !== undefined) return;
+    const valid = new Set(wiki.subjects.map(s => s.id));
+    setInternalSubjects(prev => {
+      const next = prev.filter(s => valid.has(s));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [wiki.subjects, controlledSubjects]);
 
   const renderSession = useCallback((nextTurns: RagTurn[], persist = true) => {
     turnsRef.current = nextTurns;
-    if (persist) saveTurns(nextTurns);
+    if (persist) saveTurns(nextTurns, workspaceId);
     onSessionCount?.(nextTurns.length);
     if (!nextTurns.length) {
       onRagHits?.([]);
@@ -198,7 +238,7 @@ const AskBar = memo(forwardRef<AskBarHandle, {
       />,
       'rag-session',
     );
-  }, [wiki, onDetail, onClearDetail, onOpen, onRagHits, onSessionCount]);
+  }, [wiki, workspaceId, onDetail, onClearDetail, onOpen, onRagHits, onSessionCount]);
 
   useImperativeHandle(ref, () => ({
     openSession: () => {
@@ -210,18 +250,25 @@ const AskBar = memo(forwardRef<AskBarHandle, {
     },
   }), [renderSession, wiki, onRagHits]);
 
-  // 브라우저 창을 닫았다가 다시 열어도 이전 RAG 대화 세션과 마지막 Hit 강조를 자동 복원한다
-  const restoredRef = useRef(false);
+  // 워크스페이스가 바뀔 때마다 해당 워크스페이스 전용 RAG 대화 세션을 복원한다
+  const restoredWsRef = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (restoredRef.current) return;
-    restoredRef.current = true;
-    if (turnsRef.current.length > 0) {
-      renderSession(turnsRef.current, false);
-      const last = turnsRef.current[turnsRef.current.length - 1];
+    const wsKey = workspaceId ?? '__default__';
+    if (restoredWsRef.current === wsKey) return;
+    const isSwitch = restoredWsRef.current !== undefined;
+    restoredWsRef.current = wsKey;
+    const saved = loadSavedTurns(workspaceId);
+    turnsRef.current = saved;
+    onSessionCount?.(saved.length);
+    if (saved.length > 0) {
+      renderSession(saved, false);
+      const last = saved[saved.length - 1];
       const hits = extractRagHits(wiki, last.sources);
-      if (hits.length > 0) onRagHits?.(hits);
+      onRagHits?.(hits);
+    } else if (isSwitch) {
+      onRagHits?.([]);
     }
-  }, [wiki, renderSession, onRagHits]);
+  }, [wiki, workspaceId, renderSession, onRagHits, onSessionCount]);
 
   const submit = async (value: string) => {
     const q = value.trim();
@@ -230,17 +277,23 @@ const AskBar = memo(forwardRef<AskBarHandle, {
     setError(null);
 
     const prevTurns = turnsRef.current;
-    const history = prevTurns.flatMap(t => {
-      const items: { role: 'user' | 'assistant'; content: string }[] = [{ role: 'user', content: t.question }];
-      if (t.answer) items.push({ role: 'assistant', content: t.answer });
-      return items;
-    });
+    const scopedSubjects = [...selectedSubjectsRef.current];
+    const scopeKey = [...scopedSubjects].sort().join('|');
+    // 동일한 과목 범위에서 나눈 대화만 히스토리로 전달해, 다른 과목의 이전 답변이 섞이거나 반복되는 현상을 차단한다
+    const history = prevTurns
+      .filter(t => [...(t.subjects ?? [])].sort().join('|') === scopeKey)
+      .flatMap(t => {
+        const items: { role: 'user' | 'assistant'; content: string }[] = [{ role: 'user', content: t.question }];
+        if (t.answer && t.sources.length > 0) items.push({ role: 'assistant', content: t.answer });
+        return items;
+      });
 
     const turnId = `turn-${Date.now()}`;
     let currentTurn: RagTurn = {
       id: turnId,
       question: q,
       answer: '',
+      subjects: scopedSubjects.length ? scopedSubjects : undefined,
       sources: [],
       streaming: true,
     };
@@ -256,13 +309,13 @@ const AskBar = memo(forwardRef<AskBarHandle, {
       const r = await fetch('/api/ask/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...apiAuthHeaders() },
-        body: JSON.stringify({ question: q, history }),
+        body: JSON.stringify({ question: q, history, subjects: scopedSubjects }),
       });
       if (r.status === 404) {
         const fallback = await fetch('/api/ask', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...apiAuthHeaders() },
-          body: JSON.stringify({ question: q, history }),
+          body: JSON.stringify({ question: q, history, subjects: scopedSubjects }),
         });
         if (!fallback.ok) throw new Error(`서버 응답 ${fallback.status}`);
         const res = await fallback.json();
@@ -272,6 +325,7 @@ const AskBar = memo(forwardRef<AskBarHandle, {
           answer: res.answer ?? null,
           note: res.note,
           model: res.model,
+          subjects: scopedSubjects.length ? scopedSubjects : undefined,
           sources: res.sources ?? [],
           missingInWiki: res.missingInWiki,
           streaming: false,
@@ -349,11 +403,50 @@ const AskBar = memo(forwardRef<AskBarHandle, {
     }
   };
 
+  const scopeSummary = selectedSubjects.length
+    ? selectedSubjects.length === 1
+      ? wiki.subjectLabel(selectedSubjects[0])
+      : `${wiki.subjectLabel(selectedSubjects[0])} 외 ${selectedSubjects.length - 1}개`
+    : null;
+
   return (
-    <VStack paddingInline={3} paddingBlock={2}>
-      <ChatComposer value={draft} onChange={setDraft} onSubmit={submit} isDisabled={busy} density="compact"
-        placeholder="강의 내용을 질문하세요 (이어서 질문하면 이전 대화 맥락이 유지됩니다)"
-        status={error ? { type: 'error', message: error } : undefined} />
+    <VStack paddingInline={3} paddingBlock={2} gap={1.5}>
+      <HStack gap={2} vAlign="end">
+        {subjectOptions.length > 0 && (
+          <MultiSelector
+            label="질문 과목 범위"
+            isLabelHidden
+            size="sm"
+            variant="secondary"
+            placeholder="질문 범위: 전체 과목"
+            searchPlaceholder="과목 검색..."
+            selectAllLabel="전체 선택"
+            hasSearch
+            hasSelectAll
+            hasClear
+            options={subjectOptions}
+            value={selectedSubjects}
+            onChange={setSelectedSubjects}
+            formatValue={items => (
+              items.length
+                ? items.length === 1
+                  ? `범위: ${wiki.subjectLabel(items[0].value)}`
+                  : `질문 범위 (${items.length})`
+                : '질문 범위: 전체 과목'
+            )}
+            width={190}
+          />
+        )}
+        <StackItem size="fill" style={{ minWidth: 0 }}>
+          <ChatComposer value={draft} onChange={setDraft} onSubmit={submit} isDisabled={busy} density="compact"
+            placeholder={
+              scopeSummary
+                ? `[${scopeSummary}] 범위 문서에서만 질문하세요 (이어서 질문 시 맥락 유지)`
+                : '강의 내용을 질문하세요 (이어서 질문하면 이전 대화 맥락이 유지됩니다)'
+            }
+            status={error ? { type: 'error', message: error } : undefined} />
+        </StackItem>
+      </HStack>
     </VStack>
   );
 }));

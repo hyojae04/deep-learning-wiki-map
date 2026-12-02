@@ -1,15 +1,25 @@
-"""index/embeddings.npy의 실제 384차원 e5-small 임베딩을 페이지별로 집계하고
+"""index/embeddings.npy의 실제 1,024차원 KURE-v1 임베딩을 페이지별로 집계하고
 코사인 거리 기반 t-SNE(init='pca')로 2D 좌표(embPos)와 의미 유사 이웃 엣지(embEdges)를 계산해
 public/data.json에 저장한다.
 
 실행: .venv/bin/python scripts/project_embeddings.py
 """
+import argparse
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from workspace_util import get_active_wiki_dir, get_workspace_store_dir  # noqa: E402
+
+# 전체 t-SNE 재투영을 수행하는 문서 수 단위 (20, 40, 60, ...)
+REPROJECT_INTERVAL = 20
 
 
 def compute_page_embeddings(
@@ -115,17 +125,101 @@ def attach_embedding_layout(data: dict, chunks: list[dict], emb: np.ndarray) -> 
     return data
 
 
+def should_full_reproject(prev_count: int, new_count: int, positioned_count: int) -> bool:
+    """문서 수가 20, 40, 60, ... (REPROJECT_INTERVAL 배수)에 도달·통과하거나
+    초기 좌표가 부족할 때만 전체 t-SNE 재투영을 수행한다."""
+    if positioned_count < 5:
+        return True
+    if new_count < REPROJECT_INTERVAL:
+        return False
+    return (new_count % REPROJECT_INTERVAL == 0) or ((new_count // REPROJECT_INTERVAL) > (prev_count // REPROJECT_INTERVAL))
+
+
+def attach_node_incremental(data: dict, chunks: list[dict], emb: np.ndarray, page_id: str) -> dict:
+    """20개 단위 전체 재투영 사이 구간에서 기존 노드 좌표는 유지하고,
+    새/갱신 문서 1개만 코사인 유사도 상위 이웃(k=4)의 가중 평균 위치에 증분 배치한다."""
+    nodes = data["nodes"]
+    node_indices, page_vecs = compute_page_embeddings(nodes, chunks, emb)
+    if not node_indices:
+        return data
+
+    pos_by_id = {nodes[ni]["id"]: pos for pos, ni in enumerate(node_indices)}
+    if page_id not in pos_by_id:
+        return data
+
+    t_pos = pos_by_id[page_id]
+    t_node = nodes[node_indices[t_pos]]
+    t_vec = page_vecs[t_pos]
+    sims = page_vecs @ t_vec
+    sims[t_pos] = -1.0
+
+    # 기존에 2D 좌표가 있는 이웃들 중 상위 4개로 가중 평균 좌표 계산
+    placed = [
+        (pos, nodes[node_indices[pos]]["embPos"], float(sims[pos]))
+        for pos in range(len(node_indices))
+        if pos != t_pos and isinstance(nodes[node_indices[pos]].get("embPos"), list)
+    ]
+    if not placed:
+        return attach_embedding_layout(data, chunks, emb)
+
+    placed.sort(key=lambda x: -x[2])
+    top_placed = placed[:4]
+    weights = np.array([max(0.05, sc) for _, _, sc in top_placed], dtype=np.float32)
+    weights /= weights.sum()
+    coords = np.array([xy for _, xy, _ in top_placed], dtype=np.float32)
+    new_xy = (weights[:, None] * coords).sum(axis=0)
+    t_node["embPos"] = [round(float(new_xy[0]), 1), round(float(new_xy[1]), 1)]
+
+    # 해당 노드의 의미 유사 엣지(embEdges, k=4, score >= 0.62)만 증분 갱신
+    kept_edges = [
+        e for e in data.get("embEdges", [])
+        if e["source"] != page_id and e["target"] != page_id
+    ]
+    edge_map: dict[tuple[str, str], float] = {
+        tuple(sorted((e["source"], e["target"]))): float(e["score"])
+        for e in kept_edges
+    }
+    for nbr_pos in np.argsort(-sims)[:4]:
+        sc = float(sims[int(nbr_pos)])
+        if sc < 0.62:
+            continue
+        dst_id = nodes[node_indices[int(nbr_pos)]]["id"]
+        if dst_id == page_id:
+            continue
+        key = tuple(sorted((page_id, dst_id)))
+        if sc > edge_map.get(key, -1.0):
+            edge_map[key] = sc
+
+    data["embEdges"] = [
+        {"source": a, "target": b, "score": round(sc, 3)}
+        for (a, b), sc in sorted(edge_map.items())
+    ]
+    return data
+
+
 def main():
-    emb = np.load(ROOT / "index/embeddings.npy")
-    chunks = json.loads((ROOT / "index/chunks.json").read_text(encoding="utf-8"))
-    data_path = ROOT / "public/data.json"
+    parser = argparse.ArgumentParser(description="워크스페이스 임베딩 2D t-SNE 투영 및 의미 유사 엣지 계산")
+    parser.add_argument("wiki_dir", nargs="?", default=None, help="위키 폴더 경로")
+    parser.add_argument("--sync-public", action="store_true", help="정적 오프라인 데모용 public/data.json도 함께 갱신")
+    args = parser.parse_args()
+
+    wiki_dir = get_active_wiki_dir(args.wiki_dir)
+    store_dir = get_workspace_store_dir(wiki_dir)
+    emb_path = store_dir / "embeddings.npy" if (store_dir / "embeddings.npy").is_file() else ROOT / "index/embeddings.npy"
+    chunks_path = store_dir / "chunks.json" if (store_dir / "chunks.json").is_file() else ROOT / "index/chunks.json"
+    data_path = store_dir / "data.json" if (store_dir / "data.json").is_file() else ROOT / "public/data.json"
+
+    emb = np.load(emb_path)
+    chunks = json.loads(chunks_path.read_text(encoding="utf-8"))
     data = json.loads(data_path.read_text(encoding="utf-8"))
 
     attach_embedding_layout(data, chunks, emb)
     data_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    if args.sync_public and data_path != ROOT / "public/data.json":
+        (ROOT / "public/data.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
     with_pos = sum(1 for n in data["nodes"] if "embPos" in n)
-    print(f"임베딩 2D 투영 완료: {with_pos}/{len(data['nodes'])}개 노드 · 의미 유사 엣지 {len(data.get('embEdges', []))}개")
+    print(f"임베딩 2D 투영 완료: {with_pos}/{len(data['nodes'])}개 노드 · 의미 유사 엣지 {len(data.get('embEdges', []))}개 → {data_path.relative_to(ROOT)}")
 
 
 if __name__ == "__main__":

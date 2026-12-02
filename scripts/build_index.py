@@ -1,7 +1,7 @@
 """RAG 검색 색인을 만든다: 위키 마크다운 문서 전체 → KURE-v1 (1024차원, 최대 8,192토큰) 임베딩.
 실행: npm run index [-- 위키폴더] [--force]
-결과: index/chunks.json, index/embeddings.npy, index/model_meta.json
-- 문서당 1개의 전체 벡터로 임베딩한다 (출처/참고 섹션만 제외).
+결과: index/workspaces/<hash>/{chunks.json, embeddings.npy, model_meta.json} (+ 활성 index/ 미러)
+- 숨김/시스템 폴더를 제외하고 build_data.py와 동일한 page ID 규칙을 적용한다.
 - 변경되지 않은 문서는 SHA-256 해시로 기존 임베딩을 재사용해 증분 색인한다.
 """
 import argparse
@@ -25,7 +25,11 @@ from workspace_util import (  # noqa: E402
     format_passage,
     get_active_wiki_dir,
     get_embedding_model_name,
-    get_workspace_cache_dir,
+    get_legacy_cache_dir,
+    get_workspace_store_dir,
+    iter_wiki_markdown_files,
+    resolve_page_ids,
+    strip_frontmatter,
 )
 
 DEFAULT_WIKI = get_active_wiki_dir()
@@ -50,13 +54,11 @@ def text_hash(text: str) -> str:
 def wiki_documents(wiki_dir: Path) -> list[dict]:
     """위키 페이지 전체(출처/참고 섹션 제외)를 문서당 1개 임베딩 단위로 구성한다."""
     out = []
-    for path in sorted(wiki_dir.rglob("*.md")):
+    md_files = iter_wiki_markdown_files(wiki_dir)
+    for page_id, path in resolve_page_ids(wiki_dir, md_files):
         if path.stem in SKIP_PAGES:
             continue
-        text = path.read_text(encoding="utf-8")
-        if text.startswith("---"):
-            end = text.find("\n---", 3)
-            text = text[end + 4:] if end != -1 else text
+        _, text = strip_frontmatter(path.read_text(encoding="utf-8", errors="replace"))
         title = next((l[2:].strip() for l in text.splitlines() if l.startswith("# ")), path.stem)
 
         kept_parts: list[str] = []
@@ -79,9 +81,9 @@ def wiki_documents(wiki_dir: Path) -> list[dict]:
             continue
         doc_text = f"{title}\n\n{full_body}"
         out.append({
-            "id": f"wiki:{path.stem}#전체",
+            "id": f"wiki:{page_id}#전체",
             "kind": "wiki",
-            "page": path.stem,
+            "page": page_id,
             "title": title,
             "section": "전체",
             "text": doc_text,
@@ -114,10 +116,11 @@ def _load_cache_from(cache_dir: Path) -> tuple[dict[str, np.ndarray], int | None
 
 
 def load_existing_cache(wiki_dir: Path) -> tuple[dict[str, np.ndarray], int | None]:
-    """폴더별 캐시(index/cache/<hash>)와 현재 활성 색인(index/)에서 해시 → 임베딩을 병합 재사용한다."""
+    """워크스페이스 독립 저장소(index/workspaces/<hash>), 이전 캐시(index/cache/<hash>),
+    활성 색인(index/)에서 해시 → 임베딩을 병합 재사용한다."""
     merged: dict[str, np.ndarray] = {}
     dim: int | None = None
-    for d in (OUT, get_workspace_cache_dir(wiki_dir)):
+    for d in (OUT, get_legacy_cache_dir(wiki_dir), get_workspace_store_dir(wiki_dir)):
         part, part_dim = _load_cache_from(d)
         if part_dim and dim is None:
             dim = part_dim
@@ -145,15 +148,15 @@ def main():
     if not wiki_dir.exists():
         raise SystemExit(f"위키 폴더를 찾지 못했습니다: {wiki_dir}")
 
-    cache_dir = get_workspace_cache_dir(wiki_dir)
+    store_dir = get_workspace_store_dir(wiki_dir)
     docs = wiki_documents(wiki_dir)
     if not docs:
         _, cached_dim = ({}, None) if args.force else load_existing_cache(wiki_dir)
         emb_dim = cached_dim or 1024
         emb = np.empty((0, emb_dim), dtype=np.float32)
+        save_index_files(store_dir, emb, [], emb_dim)
         save_index_files(OUT, emb, [], emb_dim)
-        save_index_files(cache_dir, emb, [], emb_dim)
-        print(f"빈 위키 폴더: 빈 색인 저장 ({OUT}/embeddings.npy {emb.shape}, chunks.json)")
+        print(f"빈 위키 폴더: 빈 색인 저장 ({store_dir.relative_to(ROOT)}/embeddings.npy {emb.shape})")
         return
 
     cache, cached_dim = ({}, None) if args.force else load_existing_cache(wiki_dir)
@@ -189,9 +192,9 @@ def main():
 
     emb = np.ascontiguousarray(emb, dtype=np.float32)
     assert emb.shape == (len(docs), emb_dim) and np.allclose(np.linalg.norm(emb[:5], axis=1), 1, atol=1e-3)
+    save_index_files(store_dir, emb, docs, emb_dim)
     save_index_files(OUT, emb, docs, emb_dim)
-    save_index_files(cache_dir, emb, docs, emb_dim)
-    print(f"저장: {OUT}/embeddings.npy {emb.shape}, chunks.json (폴더 캐시 동기화 완료)")
+    print(f"저장: {store_dir.relative_to(ROOT)}/embeddings.npy {emb.shape}, chunks.json")
 
 
 if __name__ == "__main__":
