@@ -15,7 +15,7 @@ export type WikiNode = {
 export type Sense = { where: string; meaning: string; pages: string[] };
 export type Homonym = { term: string; note: string; senses: Sense[] };
 export type Bridge = { from: string; to: string; why: string; fromPages: string[]; toPages: string[] };
-export type Word = { id: string; def: string; courses: string; mentions?: number; pageHits?: number };
+export type Word = { id: string; def: string; courses: string; mentions?: number; pageHits?: number; keywords?: string[] };
 export type Subject = { id: string; label: string; semester: string; pages: number };
 export type SubjectLink = { source: string; target: string; concepts: string[]; crossLinks: number };
 export type WikiData = {
@@ -82,6 +82,7 @@ export const COLOR = {
   c1: 'var(--color-data-categorical-blue)',
   c2: 'var(--color-data-categorical-orange)',
   c3: 'var(--color-data-categorical-green)',
+  ragHit: 'var(--color-icon-yellow)',
   pdf: 'var(--color-icon-yellow)',
   neutral: 'var(--color-data-neutral)',
   text: 'var(--color-text-primary)',

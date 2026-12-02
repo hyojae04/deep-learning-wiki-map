@@ -21,6 +21,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from workspace_util import (  # noqa: E402
+    NOINDEX_PAGES,
     format_passage,
     get_active_wiki_dir,
     get_embedding_model_name,
@@ -29,7 +30,7 @@ from workspace_util import (  # noqa: E402
 DEFAULT_WIKI = get_active_wiki_dir()
 OUT = ROOT / "index"
 MODEL = get_embedding_model_name()
-SKIP_PAGES = {"index", "log"}
+SKIP_PAGES = NOINDEX_PAGES
 WIKILINK_RE = re.compile(r"\[\[([^\]|#]*)(?:#[^\]|]*)?(?:\\?\|([^\]]*))?\]\]")
 
 

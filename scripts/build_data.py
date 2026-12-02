@@ -10,7 +10,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from workspace_util import ensure_wiki_dir, get_active_wiki_dir  # noqa: E402
+from workspace_util import NOINDEX_PAGES, ensure_wiki_dir, get_active_wiki_dir  # noqa: E402
 
 WIKI = get_active_wiki_dir(sys.argv[1] if len(sys.argv) > 1 else None)
 if not WIKI.exists():
@@ -19,7 +19,7 @@ if not WIKI.exists():
     ensure_wiki_dir(WIKI)
 if not WIKI.is_dir():
     sys.exit(f"위키 경로가 폴더가 아닙니다: {WIKI}")
-SKIP = {"index", "log", "용어사전"}  # 모든 페이지에 링크하는 허브라 그래프에서 뺀다
+SKIP = NOINDEX_PAGES | {"용어사전"}  # 허브 및 noindex 문서는 그래프·검색에서 제외
 VALID_KINDS = {"concepts", "courses", "exams", "questions"}
 
 LINK = re.compile(r"\[\[([^\]|#]*)(?:#([^\]|]*))?(?:\\?\|[^\]]*)?\]\]")
@@ -40,6 +40,42 @@ def links(text):
 
 def subject_label(key):  # "2-2_데이터_분석_입문" → "데이터 분석 입문"
     return key.split("_", 1)[1].replace("_", " ") if "_" in key else key
+
+
+def extract_keywords(body: str, limit: int = 32) -> list[str]:
+    """문서 본문의 소제목·강조(**...**)·코드(`...`)에서 검색용 핵심 하위 개념 키워드를 추출한다."""
+    seen: set[str] = set()
+    out: list[str] = []
+    # 출처/참고 섹션 제외
+    clean_parts = []
+    for i, sec in enumerate(re.split(r"^## ", body, flags=re.M)):
+        if i > 0:
+            head = sec.partition("\n")[0]
+            if "출처" in head or "참고" in head:
+                continue
+        clean_parts.append(sec)
+    src = "\n".join(clean_parts)
+
+    def add(raw: str):
+        t = re.sub(r"^\d+\.\s*", "", raw).strip(" `:.,()[]*")
+        if len(t) < 2 or len(t) > 24:
+            return
+        if t in {"한 줄 정의", "쉬운 비유", "원리", "왜 필요한가", "활용", "한계", "관련 개념", "출처", "참고", "복습"}:
+            return
+        low = t.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(t)
+
+    for m in re.finditer(r"^#{2,3}\s+(.+)$", src, flags=re.M):
+        add(m.group(1))
+    for m in re.finditer(r"`([^`\n]{2,20})`", src):
+        cand = m.group(1).strip()
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.\-+]*|[가-힣][가-힣0-9\s]{1,14}", cand):
+            add(cand)
+    for m in re.finditer(r"\*\*([^*\n]{2,20})\*\*", src):
+        add(m.group(1))
+    return out[:limit]
 
 
 def build():
@@ -137,7 +173,8 @@ def build():
                         mentions += cnt
                         page_hits += 1
                 words.append({"id": wid, "def": r[1], "courses": r[2] if len(r) > 2 else "",
-                              "mentions": mentions, "pageHits": page_hits})
+                              "mentions": mentions, "pageHits": page_hits,
+                              "keywords": extract_keywords(bodies[wid])})
     else:
         # 용어사전.md가 없는 사용자 지정 폴더는 문서 제목/첫 줄로 용어사전을 자동 구성
         for wid, n in nodes.items():
@@ -148,6 +185,21 @@ def build():
                 "courses": ", ".join(subject_label(s) for s in n["subjects"]),
                 "mentions": n["degree"],
                 "pageHits": max(1, n["degree"]),
+                "keywords": extract_keywords(bodies[wid]),
+            })
+
+    # 용어사전.md에 누락된 concepts 페이지도 자동으로 사전에 보강
+    existing_word_ids = {w["id"] for w in words}
+    for wid, n in nodes.items():
+        if n["kind"] == "concepts" and wid not in existing_word_ids:
+            first_line = next((l.strip() for l in bodies[wid].splitlines() if l.strip() and not l.startswith("#")), "")
+            words.append({
+                "id": wid,
+                "def": first_line[:180] or f"{n['title']} 개념 문서",
+                "courses": ", ".join(subject_label(s) for s in n["subjects"]),
+                "mentions": n["degree"],
+                "pageHits": max(1, n["degree"]),
+                "keywords": extract_keywords(bodies[wid]),
             })
 
     # 과목 연결: 두 과목이 함께 다루는 개념 수

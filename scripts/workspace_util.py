@@ -11,6 +11,8 @@ WORKSPACE_CONFIG = ROOT / "index" / "workspace_config.json"
 LEGACY_DEFAULT_WIKI = Path.home() / "Documents" / "study-wiki" / "wiki"
 PORTABLE_DEFAULT_WIKI = ROOT / "wiki"
 DEFAULT_EMBEDDING_MODEL = "nlpai-lab/KURE-v1"
+# 임베딩 색인·그래프·사용자 검색에서 모두 제외할 noindex 문서(파일명 stem 기준)
+NOINDEX_PAGES: set[str] = {"index", "log", "영상학습로드맵"}
 
 
 def get_embedding_model_name() -> str:

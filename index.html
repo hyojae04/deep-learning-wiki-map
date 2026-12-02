@@ -4,7 +4,8 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>과목 연결 지도</title>
-    <style>html, body, #root { height: 100%; margin: 0; overflow: hidden; }</style>
+    <!-- 다크 전용: 아티팩트 골격의 :root{color-scheme:light}보다 뒤에서 덮어써 테마 토큰이 어두운 값을 고르게 한다 -->
+    <style>:root { color-scheme: dark; } html, body, #root { height: 100%; margin: 0; overflow: hidden; background: var(--color-background-body); }</style>
   </head>
   <body>
     <div id="root"></div>

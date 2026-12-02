@@ -28,6 +28,7 @@ export type GlossaryEntry = {
   def: string;
   courses: string;
   subjects: string[];
+  keywords: string[];
   mentionsCount: number;
   pageHitsCount: number;
   degree: number;
@@ -46,22 +47,17 @@ function normalizeTokens(raw: string): string[] {
     .filter(Boolean);
 }
 
-/** 위키 용어(152개)와 동음이의어(18개)를 하나의 통합 사전 목록으로 병합한다 */
+/** 위키 용어와 동음이의어를 하나의 통합 사전 목록으로 병합한다 (이름이 정확히 일치할 때만 동음이의어 결합) */
 export function buildGlossaryEntries(wiki: Wiki): GlossaryEntry[] {
   const matchedHomonyms = new Set<Homonym>();
 
   const findHomonym = (word: Word, node?: WikiNode): Homonym | undefined => {
     const wid = word.id.trim().toLowerCase();
-    const wtitle = (node?.title ?? word.id).trim().toLowerCase();
+    const wtitle = (node?.title ?? word.id).replace(/\s*\(.*\)/, '').trim().toLowerCase();
     for (const h of wiki.homonyms) {
+      if (matchedHomonyms.has(h)) continue;
       const tokens = normalizeTokens(h.term);
       if (tokens.includes(wid) || tokens.includes(wtitle)) {
-        matchedHomonyms.add(h);
-        return h;
-      }
-    }
-    for (const h of wiki.homonyms) {
-      if (h.senses.some(s => s.pages.includes(word.id))) {
         matchedHomonyms.add(h);
         return h;
       }
@@ -78,6 +74,7 @@ export function buildGlossaryEntries(wiki: Wiki): GlossaryEntry[] {
       def: w.def,
       courses: w.courses,
       subjects: node?.subjects ?? [],
+      keywords: w.keywords ?? [],
       mentionsCount: w.mentions ?? node?.degree ?? 0,
       pageHitsCount: w.pageHits ?? node?.degree ?? 0,
       degree: node?.degree ?? 0,
@@ -87,7 +84,7 @@ export function buildGlossaryEntries(wiki: Wiki): GlossaryEntry[] {
     };
   });
 
-  // words에 정확히 대응되지 않은 동음이의어도 빠짐없이 사전에 포함
+  // words에 정확히 대응되지 않은 동음이의어(예: 인덱스, 쿼리, 노드, 모델 등)는 독립 항목으로 추가
   for (const h of wiki.homonyms) {
     if (matchedHomonyms.has(h)) continue;
     const baseLabel = h.term.replace(/\s*\(.*\)/, '').trim();
@@ -107,6 +104,7 @@ export function buildGlossaryEntries(wiki: Wiki): GlossaryEntry[] {
       def: h.note || `${h.senses.length}개 분야에서 서로 다른 맥락으로 쓰이는 동음이의어입니다.`,
       courses: h.senses.map(s => plain(s.where)).join(', '),
       subjects: [...subjSet],
+      keywords: normalizeTokens(h.term),
       mentionsCount: degSum,
       pageHitsCount: sensePages.length,
       degree: degSum,
@@ -115,6 +113,20 @@ export function buildGlossaryEntries(wiki: Wiki): GlossaryEntry[] {
   }
 
   return entries;
+}
+
+/** 한국어 검색어 변형(예: "for문" → ["for문", "for"], "반복문" → ["반복문", "반복"])을 생성해 매칭률을 높인다 */
+function expandQueryTerms(raw: string): string[] {
+  const base = raw.trim().toLowerCase();
+  if (!base) return [];
+  const parts = base.split(/[\s,/]+/).filter(Boolean);
+  const out = new Set<string>([base]);
+  for (const p of parts) {
+    out.add(p);
+    const stripped = p.replace(/(이란|에서|으로|문|은|는|이|가|을|를|의|에|로)$/, '');
+    if (stripped.length >= 2) out.add(stripped);
+  }
+  return [...out];
 }
 
 /** 단일 동음이의어의 정n각형 완전 그래프(K_n) + Union-Find 추이 폐포 시각화 */
@@ -327,7 +339,7 @@ const GlossaryView = memo(function GlossaryView({
   const homonymCount = useMemo(() => allEntries.filter(e => !!e.homonym).length, [allEntries]);
 
   const filtered = useMemo(() => {
-    const q = localQuery.trim().toLowerCase();
+    const terms = expandQueryTerms(localQuery);
     let list = allEntries;
     if (subject) {
       list = list.filter(e => e.subjects.includes(subject));
@@ -335,27 +347,42 @@ const GlossaryView = memo(function GlossaryView({
     if (filterMode === 'homonym') {
       list = list.filter(e => !!e.homonym);
     }
-    if (q) {
-      list = list.filter(
-        e =>
-          e.label.toLowerCase().includes(q) ||
-          e.def.toLowerCase().includes(q) ||
-          e.courses.toLowerCase().includes(q) ||
-          (e.homonym?.term.toLowerCase().includes(q) ?? false) ||
-          (e.homonym?.senses.some(s => s.where.toLowerCase().includes(q) || s.meaning.toLowerCase().includes(q)) ?? false),
-      );
-    }
-    return [...list].sort((a, b) => {
+
+    const matchRank = (e: GlossaryEntry): number => {
+      if (terms.length === 0) return 0;
+      const lbl = e.label.toLowerCase();
+      const homTerm = (e.homonym?.term ?? '').toLowerCase();
+      const kwLow = e.keywords.map(k => k.toLowerCase());
+      const defLow = e.def.toLowerCase();
+      const coursesLow = e.courses.toLowerCase();
+      const senseHit = e.homonym?.senses.some(s =>
+        terms.some(t => s.where.toLowerCase().includes(t) || s.meaning.toLowerCase().includes(t)),
+      ) ?? false;
+
+      if (terms.some(t => lbl === t || normalizeTokens(homTerm).includes(t))) return 1;
+      if (terms.some(t => lbl.includes(t) || homTerm.includes(t))) return 2;
+      if (terms.some(t => kwLow.some(k => k === t || k.includes(t)))) return 3;
+      if (terms.some(t => defLow.includes(t) || coursesLow.includes(t)) || senseHit) return 4;
+      return 99;
+    };
+
+    const scored = terms.length
+      ? list.map(e => ({ e, rank: matchRank(e) })).filter(x => x.rank < 99)
+      : list.map(e => ({ e, rank: 0 }));
+
+    scored.sort((a, b) => {
+      if (a.rank !== b.rank) return a.rank - b.rank;
       if (sortKey === 'homonym') {
-        const ha = a.homonym ? 1 : 0;
-        const hb = b.homonym ? 1 : 0;
+        const ha = a.e.homonym ? 1 : 0;
+        const hb = b.e.homonym ? 1 : 0;
         if (hb !== ha) return hb - ha;
-        return b.mentionsCount - a.mentionsCount;
+        return b.e.mentionsCount - a.e.mentionsCount;
       }
-      if (sortKey === 'mentions') return b.mentionsCount - a.mentionsCount || b.degree - a.degree;
-      if (sortKey === 'pageHits') return b.pageHitsCount - a.pageHitsCount || b.mentionsCount - a.mentionsCount;
-      return a.label.localeCompare(b.label, 'ko');
+      if (sortKey === 'mentions') return b.e.mentionsCount - a.e.mentionsCount || b.e.degree - a.e.degree;
+      if (sortKey === 'pageHits') return b.e.pageHitsCount - a.e.pageHitsCount || b.e.mentionsCount - a.e.mentionsCount;
+      return a.e.label.localeCompare(b.e.label, 'ko');
     });
+    return scored.map(x => x.e);
   }, [allEntries, subject, filterMode, localQuery, sortKey]);
 
   const selected = useMemo(
@@ -560,6 +587,16 @@ const GlossaryView = memo(function GlossaryView({
 
             {/* 정의 */}
             <WikiMarkdown wiki={wiki} text={selected.def} onOpen={onOpen} />
+
+            {/* 문서 내 핵심 하위 개념 / 키워드 */}
+            {selected.keywords.length > 0 && (
+              <HStack gap={1} vAlign="center" wrap="wrap">
+                <Text type="supporting" color="secondary">포함 개념:</Text>
+                {selected.keywords.slice(0, 14).map(kw => (
+                  <Token key={kw} size="sm" label={kw} />
+                ))}
+              </HStack>
+            )}
 
             {selected.homonym ? (
               <>

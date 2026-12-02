@@ -43,7 +43,7 @@ from ingest_pdf import (  # noqa: E402
     supports_temperature,
 )
 
-from workspace_util import format_query, get_embedding_model_name  # noqa: E402
+from workspace_util import NOINDEX_PAGES, format_query, get_embedding_model_name  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")  # OPENAI_API_KEY, OPENAI_MODEL — 키는 이 서버만 읽고 웹 화면으로 보내지 않는다
@@ -134,34 +134,15 @@ class IngestQuery(BaseModel):
     kind: str = Field(default="concepts")
 
 
+# 이 점수(코사인 유사도) 미만인 문서는 근거로 쓰지도 보여 주지도 않는다.
+# 30문항 평가셋에서 정답 문서 최저 0.501, 무관한 질문의 1위 문서 0.41~0.48로 0.50이 경계가 된다.
 MISSING_SCORE_THRESHOLD = 0.50
 STOPWORDS = {"뭐야", "무엇", "무엇인가", "어디에", "어떻게", "왜", "알려줘", "설명해줘", "설명", "차이", "비교", "정의", "예시", "실제로", "쓰여", "사용"}
 
 
 def is_missing_in_wiki(question: str, sources: list[dict], answer: str | None) -> bool:
     top_score = sources[0]["score"] if sources else 0.0
-    if top_score < MISSING_SCORE_THRESHOLD:
-        return True
-    if answer and "자료에 없음" in answer:
-        return True
-    # 질문의 핵심 토큰(영문/숫자 2자+ 또는 한글 2자+, 조사 제거)이 상위 3개 위키 근거에 없으면 미수록 주제로 판단
-    import re
-    raw_tokens = re.findall(r"[A-Za-z][A-Za-z0-9_-]{1,}|[가-힣]{2,}", question)
-    tokens: list[str] = []
-    for t in raw_tokens:
-        low = t.lower()
-        if not low[0].isascii():
-            low = re.sub(r"(이란|에서|으로|은|는|이|가|을|를|의|에|로|와|과|도|만)$", "", low)
-        if len(low) >= 2 and low not in STOPWORDS:
-            tokens.append(low)
-    if tokens:
-        top_blob = " ".join(f"{s['title']} {s['text']}" for s in sources[:3]).lower()
-        en_tokens = [t for t in tokens if t[0].isascii()]
-        if en_tokens and not any(t in top_blob for t in en_tokens):
-            return True
-        if not any(t in top_blob for t in tokens):
-            return True
-    return False
+    return top_score < MISSING_SCORE_THRESHOLD
 
 
 def source(i: int, scores: np.ndarray, via: str) -> dict:
@@ -189,7 +170,11 @@ def retrieve(question: str) -> tuple[list[dict], str]:
         sec = chunks[i].get("section", "")
         if "출처" in sec or "참고" in sec:
             continue
+        if scores[i] < MISSING_SCORE_THRESHOLD:
+            break  # 후보는 점수 내림차순이라 이후는 모두 임계값 미만
         page = chunks[i]["page"]
+        if page in NOINDEX_PAGES:
+            continue
         if page not in seen_pages:
             seen_pages.add(page)
             wiki_top.append(int(i))
@@ -201,7 +186,9 @@ def retrieve(question: str) -> tuple[list[dict], str]:
     if wiki_top:
         first_page = chunks[wiki_top[0]]["page"]
         linked = sorted(
-            (p for p in NBR.get(first_page, ()) if KIND.get(p) == "concepts" and p not in seen_pages and p in FIRST_CHUNK),
+            (p for p in NBR.get(first_page, ())
+             if KIND.get(p) == "concepts" and p not in seen_pages and p in FIRST_CHUNK
+             and scores[FIRST_CHUNK[p]] >= MISSING_SCORE_THRESHOLD),
             key=lambda p: -scores[FIRST_CHUNK[p]],
         )[:3]
         picked += [(FIRST_CHUNK[p], f"링크 확장 ({first_page} →)") for p in linked]

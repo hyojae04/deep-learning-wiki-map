@@ -34,7 +34,7 @@ import SubjectMap, { PairDetail, PairTable, useSubjectLinks } from '../views/Sub
 import GlossaryView from '../views/GlossaryView';
 import { PageDetail, PageLink, TermDetail } from '../views/panels';
 import type { SearchRequest } from '../views/types';
-import AskBar from '../views/AskBar';
+import AskBar, { type RagHit } from '../views/AskBar';
 import PdfIngestPanel from '../views/PdfIngest';
 
 type View = 'wiki' | 'subject' | 'glossary';
@@ -53,7 +53,7 @@ const HINT: Record<View, string> = {
 
 const LEGEND_BY_VIEW: Record<View, { color: string; label: string; ring?: boolean }[]> = {
   wiki: [{ color: YEAR_COLOR['1'], label: '1학년 과목' }, { color: YEAR_COLOR['2'], label: '2학년 과목' },
-  { color: YEAR_COLOR.both, label: '1·2학년 모두' }, { color: COLOR.pdf, label: '추가된 PDF 요약' },
+  { color: YEAR_COLOR.both, label: '1·2학년 모두' }, { color: COLOR.ragHit, label: 'RAG 검색 근거 / PDF 요약' },
   { color: COLOR.textMuted, label: '속이 빈 원 = 강의 노트', ring: true },
   { color: COLOR.textMuted, label: '찬 원 = 개념' }],
   subject: [{ color: COLOR.c1, label: '1학년 과목' }, { color: COLOR.c2, label: '2학년 과목' },
@@ -281,6 +281,7 @@ export default function Explorer() {
   const [query, setQuery] = useState('');
   const [subject, setSubject] = useState<string | null>(null);
   const [focusId, setFocusId] = useState<string | null>(null);
+  const [ragHits, setRagHits] = useState<RagHit[]>([]);
   const [isPanelOpen, setPanelOpen] = useState(true);
   const [isNavCollapsed, setNavCollapsed] = useState(false);
   const [apiKeyOpen, setApiKeyOpen] = useState(false);
@@ -302,7 +303,11 @@ export default function Explorer() {
 
   const setStatus = useCallback((s: string | null) => { statusRef.current?.set(s); }, []);
   const openPanel = useCallback(() => setPanelOpen(true), []);
-  const clearFocus = useCallback(() => setFocusId(null), []);
+  const clearFocus = useCallback(() => { setFocusId(null); setRagHits([]); }, []);
+  const handleRagHits = useCallback((hits: RagHit[]) => {
+    setRagHits(hits);
+    if (hits.length > 0) setView('wiki');
+  }, []);
 
   // 무언가를 눌러 자세히 볼 때는 접어 둔 패널도 다시 연다 (콜백 참조를 고정해 hover/zoom 시 하위 그래프 재렌더 방지)
   const showDetail = useCallback((node: ReactNode, key = String(Date.now())) => {
@@ -469,277 +474,288 @@ export default function Explorer() {
 
   return (
     <>
-    <Layout
-      start={
-        <Sidebar
-          view={view}
-          query={query}
-          subject={subject}
-          subjectOptions={subjectOptions}
-          isNavCollapsed={isNavCollapsed}
-          hasWiki={!!wiki}
-          hasCustomKey={hasCustomKey}
-          onNavCollapsedChange={setNavCollapsed}
-          onQueryChange={setQuery}
-          onSearch={search}
-          onSubjectChange={setSubject}
-          onOpenIngest={openIngest}
-          onOpenApiKey={openApiKeyModal}
-          onOpenFolder={openFolderModal}
-          onSwitchView={switchView}
-        />
-      }
-      content={
-        <LayoutContent padding={0} isScrollable={false} role="main">
-          <VStack height="100%">
-            <StatusBar
-              ref={statusRef}
-              hint={HINT[view]}
-              isPanelOpen={isPanelOpen}
-              onOpenPanel={openPanel}
-              showLayoutToggle={view === 'wiki'}
-              layoutMode={layoutMode}
-              onLayoutModeChange={setLayoutMode}
-            />
-            <StackItem size="fill" style={{ minHeight: 0, overflow: 'hidden' }}>
-              {viewProps && view === 'wiki' && (
-                <WikiGraph {...viewProps} layoutMode={layoutMode} filters={graphFilters} onClearFocus={clearFocus} />
-              )}
-              {viewProps && view === 'subject' && <SubjectMap {...viewProps} />}
-              {viewProps && view === 'glossary' && <GlossaryView {...viewProps} />}
-            </StackItem>
-            <HStack hAlign="between" vAlign="center" gap={2} paddingInline={3} wrap="wrap" style={{ flexShrink: 0 }}>
-              <Legend items={LEGEND_BY_VIEW[view]} />
-              {view === 'wiki' && (
-                <HStack gap={1.5} vAlign="center" wrap="wrap">
-                  <Popover
-                    label="그래프 표시 필터"
-                    placement="above"
-                    alignment="end"
-                    width={260}
-                    padding={3}
-                    content={
-                      <VStack gap={2}>
-                        <HStack hAlign="between" vAlign="center">
-                          <Text weight="semibold">표시 항목</Text>
-                          <Button
-                            label="초기화"
-                            size="sm"
-                            variant="ghost"
-                            onClick={() => setGraphFilters(DEFAULT_WIKI_FILTERS)}
-                          />
-                        </HStack>
-                        <VStack gap={1}>
-                          <Text type="supporting" color="secondary">문서 유형</Text>
-                          <HStack gap={3} wrap="wrap">
-                            <CheckboxInput
-                              label="개념"
+      <Layout
+        start={
+          <Sidebar
+            view={view}
+            query={query}
+            subject={subject}
+            subjectOptions={subjectOptions}
+            isNavCollapsed={isNavCollapsed}
+            hasWiki={!!wiki}
+            hasCustomKey={hasCustomKey}
+            onNavCollapsedChange={setNavCollapsed}
+            onQueryChange={setQuery}
+            onSearch={search}
+            onSubjectChange={setSubject}
+            onOpenIngest={openIngest}
+            onOpenApiKey={openApiKeyModal}
+            onOpenFolder={openFolderModal}
+            onSwitchView={switchView}
+          />
+        }
+        content={
+          <LayoutContent padding={0} isScrollable={false} role="main">
+            <VStack height="100%">
+              <StatusBar
+                ref={statusRef}
+                hint={HINT[view]}
+                isPanelOpen={isPanelOpen}
+                onOpenPanel={openPanel}
+                showLayoutToggle={view === 'wiki'}
+                layoutMode={layoutMode}
+                onLayoutModeChange={setLayoutMode}
+              />
+              {/* contain: 용어사전 표가 자연 너비를 약 1,000,000px로 보고해 사이드바·패널을 0으로 밀어내던 문제 차단 */}
+              <StackItem size="fill" style={{ minHeight: 0, overflow: 'hidden', contain: 'inline-size' }}>
+                {viewProps && view === 'wiki' && (
+                  <WikiGraph {...viewProps} layoutMode={layoutMode} filters={graphFilters} ragHits={ragHits} onClearFocus={clearFocus} />
+                )}
+                {viewProps && view === 'subject' && <SubjectMap {...viewProps} />}
+                {viewProps && view === 'glossary' && <GlossaryView {...viewProps} />}
+              </StackItem>
+              <HStack hAlign="between" vAlign="center" gap={2} paddingInline={3} wrap="wrap" style={{ flexShrink: 0 }}>
+                <Legend items={LEGEND_BY_VIEW[view]} />
+                {view === 'wiki' && (
+                  <HStack gap={1.5} vAlign="center" wrap="wrap">
+                    <Popover
+                      label="그래프 표시 필터"
+                      placement="above"
+                      alignment="end"
+                      width={260}
+                      padding={3}
+                      content={
+                        <VStack gap={2}>
+                          <HStack hAlign="between" vAlign="center">
+                            <Text weight="semibold">표시 항목</Text>
+                            <Button
+                              label="초기화"
                               size="sm"
-                              value={graphFilters.showConcepts}
-                              onChange={checked => setGraphFilters(f => ({ ...f, showConcepts: checked }))}
-                            />
-                            <CheckboxInput
-                              label="강의 노트"
-                              size="sm"
-                              value={graphFilters.showCourses}
-                              onChange={checked => setGraphFilters(f => ({ ...f, showCourses: checked }))}
+                              variant="ghost"
+                              onClick={() => setGraphFilters(DEFAULT_WIKI_FILTERS)}
                             />
                           </HStack>
-                        </VStack>
-                        <Divider />
-                        <VStack gap={1}>
-                          <Text type="supporting" color="secondary">학년</Text>
-                          <HStack gap={3} wrap="wrap">
+                          <VStack gap={1}>
+                            <Text type="supporting" color="secondary">문서 유형</Text>
+                            <HStack gap={3} wrap="wrap">
+                              <CheckboxInput
+                                label="개념"
+                                size="sm"
+                                value={graphFilters.showConcepts}
+                                onChange={checked => setGraphFilters(f => ({ ...f, showConcepts: checked }))}
+                              />
+                              <CheckboxInput
+                                label="강의 노트"
+                                size="sm"
+                                value={graphFilters.showCourses}
+                                onChange={checked => setGraphFilters(f => ({ ...f, showCourses: checked }))}
+                              />
+                            </HStack>
+                          </VStack>
+                          <Divider />
+                          <VStack gap={1}>
+                            <Text type="supporting" color="secondary">학년</Text>
+                            <HStack gap={3} wrap="wrap">
+                              <CheckboxInput
+                                label="1학년"
+                                size="sm"
+                                value={graphFilters.showYear1}
+                                onChange={checked => setGraphFilters(f => ({ ...f, showYear1: checked }))}
+                              />
+                              <CheckboxInput
+                                label="2학년"
+                                size="sm"
+                                value={graphFilters.showYear2}
+                                onChange={checked => setGraphFilters(f => ({ ...f, showYear2: checked }))}
+                              />
+                              <CheckboxInput
+                                label="공통"
+                                size="sm"
+                                value={graphFilters.showBoth}
+                                onChange={checked => setGraphFilters(f => ({ ...f, showBoth: checked }))}
+                              />
+                            </HStack>
+                          </VStack>
+                          <Divider />
+                          <VStack gap={1}>
+                            <Text type="supporting" color="secondary">영역 · 특수 필터</Text>
                             <CheckboxInput
-                              label="1학년"
+                              label="과목 범위 (군집 영역)"
                               size="sm"
-                              value={graphFilters.showYear1}
-                              onChange={checked => setGraphFilters(f => ({ ...f, showYear1: checked }))}
+                              value={graphFilters.showClusters}
+                              onChange={checked => setGraphFilters(f => ({ ...f, showClusters: checked }))}
                             />
                             <CheckboxInput
-                              label="2학년"
+                              label="동음이의어 노드만 보기"
                               size="sm"
-                              value={graphFilters.showYear2}
-                              onChange={checked => setGraphFilters(f => ({ ...f, showYear2: checked }))}
+                              value={graphFilters.onlyHomonyms}
+                              onChange={checked => setGraphFilters(f => ({ ...f, onlyHomonyms: checked }))}
                             />
-                            <CheckboxInput
-                              label="공통"
-                              size="sm"
-                              value={graphFilters.showBoth}
-                              onChange={checked => setGraphFilters(f => ({ ...f, showBoth: checked }))}
-                            />
-                          </HStack>
+                          </VStack>
                         </VStack>
-                        <Divider />
-                        <VStack gap={1}>
-                          <Text type="supporting" color="secondary">영역 표시</Text>
-                          <CheckboxInput
-                            label="과목 범위 (군집 영역)"
-                            size="sm"
-                            value={graphFilters.showClusters}
-                            onChange={checked => setGraphFilters(f => ({ ...f, showClusters: checked }))}
-                          />
-                        </VStack>
-                      </VStack>
-                    }
-                  >
-                    <Button
-                      label={
-                        [
-                          !graphFilters.showConcepts,
-                          !graphFilters.showCourses,
-                          !graphFilters.showYear1,
-                          !graphFilters.showYear2,
-                          !graphFilters.showBoth,
-                          !graphFilters.showClusters,
-                        ].some(Boolean)
-                          ? '표시 필터 (적용 중)'
-                          : '표시 필터'
                       }
+                    >
+                      <Button
+                        label={
+                          [
+                            !graphFilters.showConcepts,
+                            !graphFilters.showCourses,
+                            !graphFilters.showYear1,
+                            !graphFilters.showYear2,
+                            !graphFilters.showBoth,
+                            !graphFilters.showClusters,
+                            graphFilters.onlyHomonyms,
+                          ].some(Boolean)
+                            ? '표시 필터 (적용 중)'
+                            : '표시 필터'
+                        }
+                        size="sm"
+                        variant="secondary"
+                        icon={<Icon icon={SlidersHorizontal} size="sm" />}
+                      />
+                    </Popover>
+                    <MultiSelector
+                      label="세부 과목 선택"
+                      isLabelHidden
                       size="sm"
                       variant="secondary"
-                      icon={<Icon icon={SlidersHorizontal} size="sm" />}
+                      placeholder="세부 과목: 전체"
+                      searchPlaceholder="과목 검색..."
+                      selectAllLabel="전체 과목 선택"
+                      hasSearch
+                      hasSelectAll
+                      hasClear
+                      options={subjectOptions}
+                      value={graphFilters.selectedSubjects}
+                      onChange={vals => setGraphFilters(f => ({ ...f, selectedSubjects: vals }))}
+                      formatValue={items => (items.length ? `세부 과목 (${items.length})` : '세부 과목: 전체')}
+                      width={180}
                     />
-                  </Popover>
-                  <MultiSelector
-                    label="세부 과목 선택"
-                    isLabelHidden
-                    size="sm"
-                    variant="secondary"
-                    placeholder="세부 과목: 전체"
-                    searchPlaceholder="과목 검색..."
-                    selectAllLabel="전체 과목 선택"
-                    hasSearch
-                    hasSelectAll
-                    hasClear
-                    options={subjectOptions}
-                    value={graphFilters.selectedSubjects}
-                    onChange={vals => setGraphFilters(f => ({ ...f, selectedSubjects: vals }))}
-                    formatValue={items => (items.length ? `세부 과목 (${items.length})` : '세부 과목: 전체')}
-                    width={180}
-                  />
-                </HStack>
+                  </HStack>
+                )}
+              </HStack>
+              {wiki && <AskBar wiki={wiki} onOpen={openPage} onDetail={handleDetail} onRagHits={handleRagHits} />}
+            </VStack>
+          </LayoutContent>
+        }
+        end={
+          isPanelOpen ? (
+            <LayoutPanel width={400} hasDivider padding={3} label="자세히" >
+              <HStack hAlign="end">
+                <IconButton label="설명 패널 접기" tooltip="설명 패널 접기" variant="ghost" size="sm"
+                  icon={<Icon icon="chevronsRight" />} onClick={() => setPanelOpen(false)} />
+              </HStack>
+              {wiki && (
+                <StackItem key={detail?.key ?? 'intro-' + view}>
+                  {detail?.node ?? <Intro view={view} layoutMode={layoutMode} wiki={wiki} onOpen={openPage} onDetail={handleDetail} />}
+                </StackItem>
               )}
-            </HStack>
-            {wiki && <AskBar wiki={wiki} onOpen={openPage} onDetail={handleDetail} onReload={reloadWiki} />}
-          </VStack>
-        </LayoutContent>
-      }
-      end={isPanelOpen ? (
-        <LayoutPanel width={400} hasDivider padding={3} label="자세히">
-          <HStack hAlign="end">
-            <IconButton label="설명 패널 접기" tooltip="설명 패널 접기" variant="ghost" size="sm"
-              icon={<Icon icon="chevronsRight" />} onClick={() => setPanelOpen(false)} />
-          </HStack>
-          {wiki && (
-            <StackItem key={detail?.key ?? 'intro-' + view}>
-              {detail?.node ?? <Intro view={view} layoutMode={layoutMode} wiki={wiki} onOpen={openPage} onDetail={handleDetail} />}
-            </StackItem>
-          )}
-        </LayoutPanel>
-      ) : undefined}
-    />
-    <Dialog
-      isOpen={apiKeyOpen}
-      onOpenChange={setApiKeyOpen}
-      width={440}
-      padding={4}
-      purpose="form"
-    >
-      <VStack gap={3}>
-        <Heading level={3}>개인 OpenAI API 키 설정</Heading>
-        <Text type="supporting" color="secondary">
-          입력한 키는 이 브라우저(localStorage)에만 저장되며, RAG 답변·PDF 정리·질의 위키 생성 요청 시에만 로컬 서버를 거쳐 OpenAI API로 전달됩니다. 비워 두면 서버 .env 기본값을 사용합니다.
-        </Text>
-        <TextInput
-          label="OpenAI API Key"
-          type="password"
-          placeholder="sk-..."
-          value={apiKeyDraft}
-          onChange={setApiKeyDraft}
-          onEnter={saveApiKeySettings}
-          width="100%"
-        />
-        <Selector
-          label="사용할 모델"
-          options={MODEL_OPTIONS}
-          value={modelDraft}
-          onChange={v => { if (v) setModelDraft(v); }}
-          width="100%"
-        />
-        <HStack gap={2} hAlign="between" vAlign="center">
-          <Button
-            label="초기화"
-            variant="ghost"
-            size="sm"
-            isDisabled={!apiKeyDraft && !hasCustomKey}
-            onClick={clearApiKeySettings}
-          />
-          <HStack gap={1.5}>
-            <Button label="취소" variant="ghost" onClick={() => setApiKeyOpen(false)} />
-            <Button label="저장" variant="primary" onClick={saveApiKeySettings} />
-          </HStack>
-        </HStack>
-      </VStack>
-    </Dialog>
-    <Dialog
-      isOpen={folderOpen}
-      onOpenChange={open => { if (!open && !folderBusy) setFolderOpen(false); }}
-      width={500}
-      padding={4}
-      purpose="form"
-    >
-      <VStack gap={3}>
-        <Heading level={3}>위키 로컬 폴더 관리</Heading>
-        <Text type="supporting" color="secondary">
-          마크다운(.md) 문서가 들어 있는 로컬 폴더를 선택하면, 해당 폴더를 기준으로 그래프·용어사전·RAG 색인을 자동으로 갱신합니다. 웹에서 문서를 추가하거나 삭제할 때도 이 폴더에 동기화됩니다.
-        </Text>
-        <HStack gap={1.5} vAlign="end">
-          <StackItem size="fill">
-            <TextInput
-              label="위키 폴더 경로"
-              placeholder="로컬 위키 폴더 경로 (예: ./wiki)"
-              value={folderDraft}
-              onChange={setFolderDraft}
-              isDisabled={folderBusy}
-              width="100%"
-            />
-          </StackItem>
-          <Button
-            label={folderPicking ? '선택 중…' : '폴더 찾아보기'}
-            variant="secondary"
-            isLoading={folderPicking}
-            isDisabled={folderBusy}
-            onClick={pickFolderNative}
-          />
-        </HStack>
-        {folderMdCount !== null && (
+            </LayoutPanel>
+          ) : undefined}
+      />
+      <Dialog
+        isOpen={apiKeyOpen}
+        aria-label="개인 OpenAI API 키 설정"
+        onOpenChange={setApiKeyOpen}
+        width={440}
+        padding={4}
+        purpose="form"
+      >
+        <VStack gap={3}>
+          <Heading level={3}>개인 OpenAI API 키 설정</Heading>
           <Text type="supporting" color="secondary">
-            감지된 마크다운 문서: {folderMdCount}개
+            입력한 키는 이 브라우저(localStorage)에만 저장되며, RAG 답변·PDF 정리·질의 위키 생성 요청 시에만 로컬 서버를 거쳐 OpenAI API로 전달됩니다. 비워 두면 서버 .env 기본값을 사용합니다.
           </Text>
-        )}
-        {folderError && <Text type="supporting" color="accent">{folderError}</Text>}
-        <HStack gap={2} hAlign="between" vAlign="center">
-          <Button
-            label="기본 폴더로"
-            variant="ghost"
-            size="sm"
-            isDisabled={folderBusy || !defaultFolder || folderDraft === defaultFolder}
-            onClick={() => setFolderDraft(defaultFolder)}
+          <TextInput
+            label="OpenAI API Key"
+            type="password"
+            placeholder="sk-..."
+            value={apiKeyDraft}
+            onChange={setApiKeyDraft}
+            onEnter={saveApiKeySettings}
+            width="100%"
           />
-          <HStack gap={1.5}>
-            <Button label="취소" variant="ghost" isDisabled={folderBusy} onClick={() => setFolderOpen(false)} />
+          <Selector
+            label="사용할 모델"
+            options={MODEL_OPTIONS}
+            value={modelDraft}
+            onChange={v => { if (v) setModelDraft(v); }}
+            width="100%"
+          />
+          <HStack gap={2} hAlign="between" vAlign="center">
             <Button
-              label={folderBusy ? '폴더 적용 및 재색인 중…' : '폴더 적용 및 재색인'}
-              variant="primary"
-              isLoading={folderBusy}
-              isDisabled={!folderDraft.trim()}
-              onClick={applyFolderSelection}
+              label="초기화"
+              variant="ghost"
+              size="sm"
+              isDisabled={!apiKeyDraft && !hasCustomKey}
+              onClick={clearApiKeySettings}
+            />
+            <HStack gap={1.5}>
+              <Button label="취소" variant="ghost" onClick={() => setApiKeyOpen(false)} />
+              <Button label="저장" variant="primary" onClick={saveApiKeySettings} />
+            </HStack>
+          </HStack>
+        </VStack>
+      </Dialog>
+      <Dialog
+        isOpen={folderOpen}
+        aria-label="위키 로컬 폴더 관리"
+        onOpenChange={open => { if (!open && !folderBusy) setFolderOpen(false); }}
+        width={500}
+        padding={4}
+        purpose="form"
+      >
+        <VStack gap={3}>
+          <Heading level={3}>위키 로컬 폴더 관리</Heading>
+          <Text type="supporting" color="secondary">
+            마크다운(.md) 문서가 들어 있는 로컬 폴더를 선택하면, 해당 폴더를 기준으로 그래프·용어사전·RAG 색인을 자동으로 갱신합니다. 웹에서 문서를 추가하거나 삭제할 때도 이 폴더에 동기화됩니다.
+          </Text>
+          <HStack gap={1.5} vAlign="end">
+            <StackItem size="fill">
+              <TextInput
+                label="위키 폴더 경로"
+                placeholder="로컬 위키 폴더 경로 (예: ./wiki)"
+                value={folderDraft}
+                onChange={setFolderDraft}
+                isDisabled={folderBusy}
+                width="100%"
+              />
+            </StackItem>
+            <Button
+              label={folderPicking ? '선택 중…' : '폴더 찾아보기'}
+              variant="secondary"
+              isLoading={folderPicking}
+              isDisabled={folderBusy}
+              onClick={pickFolderNative}
             />
           </HStack>
-        </HStack>
-      </VStack>
-    </Dialog>
+          {folderMdCount !== null && (
+            <Text type="supporting" color="secondary">
+              감지된 마크다운 문서: {folderMdCount}개
+            </Text>
+          )}
+          {folderError && <Text type="supporting" color="accent">{folderError}</Text>}
+          <HStack gap={2} hAlign="between" vAlign="center">
+            <Button
+              label="기본 폴더로"
+              variant="ghost"
+              size="sm"
+              isDisabled={folderBusy || !defaultFolder || folderDraft === defaultFolder}
+              onClick={() => setFolderDraft(defaultFolder)}
+            />
+            <HStack gap={1.5}>
+              <Button label="취소" variant="ghost" isDisabled={folderBusy} onClick={() => setFolderOpen(false)} />
+              <Button
+                label={folderBusy ? '폴더 적용 및 재색인 중…' : '폴더 적용 및 재색인'}
+                variant="primary"
+                isLoading={folderBusy}
+                isDisabled={!folderDraft.trim()}
+                onClick={applyFolderSelection}
+              />
+            </HStack>
+          </HStack>
+        </VStack>
+      </Dialog>
     </>
   );
 }

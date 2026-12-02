@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import * as d3 from 'd3';
 import { COLOR, YEAR_COLOR, type Wiki, type WikiNode } from '../lib/data';
 import { useSizeRef, useZoom } from '../lib/useZoom';
+import type { RagHit } from './AskBar';
 import { findBest, type ViewProps } from './types';
 
 export type WikiLayoutMode = 'embedding' | 'subject';
@@ -13,6 +14,7 @@ export type WikiGraphFilters = {
   showYear2: boolean;
   showBoth: boolean;
   showClusters: boolean;
+  onlyHomonyms: boolean;
   selectedSubjects: string[];
 };
 
@@ -23,6 +25,7 @@ export const DEFAULT_WIKI_FILTERS: WikiGraphFilters = {
   showYear2: true,
   showBoth: true,
   showClusters: true,
+  onlyHomonyms: false,
   selectedSubjects: [],
 };
 
@@ -85,11 +88,13 @@ function computeEmbeddingLayout(wiki: Wiki): WikiLayout {
   const hasEmb = wiki.nodes.some(n => Array.isArray(n.embPos));
   if (!hasEmb) return computeSubjectLayout(wiki);
 
-  const nodes: N[] = wiki.nodes.map(d => ({
-    ...d,
-    x: d.embPos?.[0] ?? 0,
-    y: d.embPos?.[1] ?? 0,
-  }));
+  const nodes: N[] = wiki.nodes
+    .filter(d => Array.isArray(d.embPos))
+    .map(d => ({
+      ...d,
+      x: d.embPos![0],
+      y: d.embPos![1],
+    }));
   const byId = new Map(nodes.map(n => [n.id, n]));
 
   d3.forceSimulation(nodes)
@@ -133,7 +138,8 @@ const WikiGraph = memo(function WikiGraph({
   onSearchDone,
   layoutMode = 'embedding',
   filters = DEFAULT_WIKI_FILTERS,
-}: ViewProps & { layoutMode?: WikiLayoutMode; filters?: WikiGraphFilters; onClearFocus?: () => void }) {
+  ragHits = [],
+}: ViewProps & { layoutMode?: WikiLayoutMode; filters?: WikiGraphFilters; ragHits?: RagHit[]; onClearFocus?: () => void }) {
   const svgRef = useRef<SVGSVGElement>(null);
   const gRef = useRef<SVGGElement>(null);
   const zoom = useZoom(svgRef, gRef);
@@ -183,15 +189,67 @@ const WikiGraph = memo(function WikiGraph({
     [filters.selectedSubjects],
   );
 
-  const visibleNodes = useMemo(() => nodes.filter(d => {
-    const kindOk = d.kind === 'concepts' ? filters.showConcepts : filters.showCourses;
-    if (!kindOk) return false;
-    if (d.year === '1' && !filters.showYear1) return false;
-    if (d.year === '2' && !filters.showYear2) return false;
-    if (d.year !== '1' && d.year !== '2' && !filters.showBoth) return false;
-    if (selectedSubjectSet && !d.subjects.some(s => selectedSubjectSet.has(s))) return false;
-    return true;
-  }), [nodes, filters, selectedSubjectSet]);
+  // 각 노드가 어떤 동음이의어에 속하는지 매핑
+  const homonymTermsByNode = useMemo(() => {
+    const map = new Map<string, string[]>();
+    const addTerm = (pid: string, label: string) => {
+      const list = map.get(pid);
+      if (!list) map.set(pid, [label]);
+      else if (!list.includes(label)) list.push(label);
+    };
+
+    for (const h of wiki.homonyms) {
+      const shortTerm = h.term.replace(/\s*\(.*\)/, '').trim();
+      const tokens = new Set(h.term.split(/[()/·,]/).map(s => s.trim().toLowerCase()).filter(Boolean));
+      for (const s of h.senses) {
+        for (const pid of s.pages) addTerm(pid, shortTerm);
+      }
+      for (const n of wiki.nodes) {
+        const idLow = n.id.trim().toLowerCase();
+        const titleLow = n.title.replace(/\s*\(.*\)/, '').trim().toLowerCase();
+        if (tokens.has(idLow) || tokens.has(titleLow)) addTerm(n.id, shortTerm);
+      }
+    }
+    return map;
+  }, [wiki]);
+
+  const ragHitMap = useMemo(
+    () => new Map(ragHits.map(h => [h.page, h])),
+    [ragHits],
+  );
+  const hasRagHits = ragHitMap.size > 0;
+
+  // RAG 검색 근거가 들어오면 해당 노드들이 한눈에 보이도록 자동으로 시점을 맞춘다
+  useEffect(() => {
+    if (!ragHits.length) return;
+    const { w, h } = sizeRef.current;
+    if (!w || !h) return;
+    const hitNodes = ragHits
+      .map(hit => nodes.find(n => n.id === hit.page))
+      .filter((n): n is N => Boolean(n && n.x !== undefined && n.y !== undefined));
+    if (hitNodes.length === 1) {
+      zoom.to(hitNodes[0].x!, hitNodes[0].y!, 1.8, w, h);
+    } else if (hitNodes.length > 1) {
+      zoom.fit(hitNodes as { x: number; y: number }[], w, h, 90, 500, 2.2);
+    }
+  }, [ragHits, nodes, zoom, sizeRef]);
+
+  const visibleNodes = useMemo(() => {
+    const filtered = nodes.filter(d => {
+      if (ragHitMap.has(d.id)) return true;
+      const kindOk = d.kind === 'concepts' ? filters.showConcepts : filters.showCourses;
+      if (!kindOk) return false;
+      if (d.year === '1' && !filters.showYear1) return false;
+      if (d.year === '2' && !filters.showYear2) return false;
+      if (d.year !== '1' && d.year !== '2' && !filters.showBoth) return false;
+      if (filters.onlyHomonyms && !homonymTermsByNode.has(d.id)) return false;
+      if (selectedSubjectSet && !d.subjects.some(s => selectedSubjectSet.has(s))) return false;
+      return true;
+    });
+    if (!hasRagHits) return filtered;
+    // RAG hit 노드를 맨 위에 그려 노란색 포커스와 라벨이 가려지지 않게 한다
+    return filtered.sort((a, b) => Number(ragHitMap.has(a.id)) - Number(ragHitMap.has(b.id)));
+  }, [nodes, filters, selectedSubjectSet, homonymTermsByNode, ragHitMap, hasRagHits]);
 
   const visibleClusters = useMemo(
     () => (selectedSubjectSet ? clusters.filter(c => selectedSubjectSet.has(c.id)) : clusters),
@@ -209,8 +267,10 @@ const WikiGraph = memo(function WikiGraph({
   const activeSubjects = active ? wiki.byId.get(active)?.subjects : undefined;
   const isOn = (id: string) => !active || id === active || !!activeNbr?.has(id);
   const inSubject = (d: WikiNode) => !subject || d.subjects.includes(subject);
-  const lit = (d: WikiNode) => (active ? isOn(d.id) : inSubject(d));
+  const lit = (d: WikiNode) => (active ? isOn(d.id) : hasRagHits ? ragHitMap.has(d.id) : inSubject(d));
   const edgeOn = (e: E) => !!active && (e.source.id === active || e.target.id === active);
+  const edgeRagBoth = (e: E) => hasRagHits && ragHitMap.has(e.source.id) && ragHitMap.has(e.target.id);
+  const edgeRagAny = (e: E) => hasRagHits && (ragHitMap.has(e.source.id) || ragHitMap.has(e.target.id));
 
   return (
     <svg ref={svgRef} width="100%" height="100%" role="img"
@@ -244,11 +304,22 @@ const WikiGraph = memo(function WikiGraph({
           </g>
         )}
         <g style={{ pointerEvents: 'none' }}>
-          {visibleEdges.map((e, i) => (
-            <line key={i} x1={e.source.x} y1={e.source.y} x2={e.target.x} y2={e.target.y}
-              stroke={COLOR.edge}
-              strokeOpacity={active ? (edgeOn(e) ? 0 : 0.12) : (layoutMode === 'embedding' ? 0.35 : 0.55)} />
-          ))}
+          {visibleEdges.map((e, i) => {
+            const bothRag = edgeRagBoth(e);
+            const anyRag = edgeRagAny(e);
+            return (
+              <line key={i} x1={e.source.x} y1={e.source.y} x2={e.target.x} y2={e.target.y}
+                stroke={bothRag ? COLOR.ragHit : COLOR.edge}
+                strokeWidth={bothRag ? 2 : 1}
+                strokeOpacity={
+                  active
+                    ? (edgeOn(e) ? 0 : 0.12)
+                    : hasRagHits
+                      ? (bothRag ? 0.85 : anyRag ? 0.24 : 0.07)
+                      : (layoutMode === 'embedding' ? 0.35 : 0.55)
+                } />
+            );
+          })}
         </g>
         <g style={{ pointerEvents: 'none' }}>
           {active && visibleEdges.filter(edgeOn).map((e, i) => (
@@ -259,12 +330,21 @@ const WikiGraph = memo(function WikiGraph({
         <g>
           {visibleNodes.map(d => {
             const isPdf = d.source === 'pdf';
+            const homTerms = homonymTermsByNode.get(d.id);
+            const ragHit = ragHitMap.get(d.id);
             const color = isPdf ? COLOR.pdf : YEAR_COLOR[d.year];
             const on = lit(d);
-            const alpha = on ? 1 : 0.22;
+            const alpha = on ? 1 : hasRagHits ? 0.16 : 0.22;
             const isActive = d.id === active;
-            const r = (isPdf ? radius(d) + 2 : radius(d)) * (isActive ? 1.45 : 1);
-            const showLabel = isPdf || top.has(d.id) || (!!active && isOn(d.id));
+            const baseR = isPdf ? radius(d) + 2 : radius(d);
+            const r = baseR * (isActive ? 1.45 : ragHit ? (ragHit.rank === 1 ? 1.45 : 1.25) : 1);
+            const showLabel = Boolean(ragHit) || filters.onlyHomonyms || isPdf || top.has(d.id) || (!!active && isOn(d.id));
+            const shortTitle = d.title.length > 18 ? d.title.slice(0, 17) + '…' : d.title;
+            const displayLabel = ragHit
+              ? `#${ragHit.rank} ${shortTitle} (${ragHit.score.toFixed(2)})`
+              : filters.onlyHomonyms && homTerms?.length
+                ? `${shortTitle} [${homTerms.slice(0, 2).join('·')}]`
+                : shortTitle;
             return (
               <g key={d.id} transform={`translate(${d.x},${d.y})`}
                 style={{ cursor: 'pointer' }}
@@ -272,25 +352,42 @@ const WikiGraph = memo(function WikiGraph({
                   if (zoom.isZooming.current) return;
                   setHover(d.id);
                   const modeHint = layoutMode === 'embedding' ? `임베딩 이웃 ${nbr.get(d.id)?.size ?? 0}개` : `링크 ${d.degree}개`;
+                  const ragTag = ragHit ? `[RAG 근거 #${ragHit.rank} · 유사도 ${ragHit.score.toFixed(2)}] ` : '';
                   const pdfTag = isPdf ? `[PDF 자료요약${d.summaryFile ? ` · ${d.summaryFile}` : ''}] ` : '';
-                  onStatus(`${pdfTag}${d.title} · ${d.subjects.map(wiki.subjectLabel).join(', ') || '과목 없음'} · ${modeHint}`);
+                  const homTag = homTerms?.length ? `[동음이의어: ${homTerms.join(', ')}] ` : '';
+                  onStatus(`${ragTag}${homTag}${pdfTag}${d.title} · ${d.subjects.map(wiki.subjectLabel).join(', ') || '과목 없음'} · ${modeHint}`);
                 }}
                 onMouseLeave={() => { setHover(null); onStatus(null); }}
                 onClick={e => { e.stopPropagation(); setHover(null); onOpen(d.id); }}>
+                {ragHit && (
+                  <>
+                    <circle r={r + 8} fill={COLOR.ragHit} fillOpacity={0.28 * alpha} style={{ pointerEvents: 'none' }} />
+                    <circle r={r + 3.5} fill="none" stroke={COLOR.ragHit}
+                      strokeWidth={ragHit.rank === 1 ? 3 : 2.4} strokeOpacity={0.95 * alpha}
+                      style={{ pointerEvents: 'none' }} />
+                  </>
+                )}
                 <circle r={r}
                   fillOpacity={alpha}
                   strokeOpacity={alpha}
                   style={{
-                    fill: d.kind === 'courses' && !isPdf ? COLOR.surface : color,
-                    stroke: isPdf ? COLOR.text : (d.kind === 'courses' ? color : COLOR.surface),
-                    strokeWidth: isActive ? 2.8 : isPdf ? 2.2 : d.kind === 'courses' ? 2 : 1.5,
+                    fill: ragHit ? COLOR.ragHit : (d.kind === 'courses' && !isPdf ? COLOR.surface : color),
+                    stroke: ragHit ? COLOR.text : isPdf ? COLOR.text : (d.kind === 'courses' ? color : COLOR.surface),
+                    strokeWidth: isActive ? 2.8 : ragHit ? 2.2 : isPdf ? 2.2 : d.kind === 'courses' ? 2 : 1.5,
                   }} />
                 {showLabel && (
-                  <text x={radius(d) + 3} y={4} fontSize={11}
+                  <text x={r + (ragHit ? 6 : 3)} y={4} fontSize={ragHit ? 12 : 11}
+                    fontWeight={ragHit ? 700 : 400}
                     fillOpacity={alpha}
                     strokeOpacity={alpha}
-                    style={{ fill: COLOR.text, paintOrder: 'stroke', stroke: COLOR.surface, strokeWidth: 3, pointerEvents: 'none' }}>
-                    {d.title.length > 18 ? d.title.slice(0, 17) + '…' : d.title}
+                    style={{
+                      fill: COLOR.text,
+                      paintOrder: 'stroke',
+                      stroke: COLOR.surface,
+                      strokeWidth: ragHit ? 3.5 : 3,
+                      pointerEvents: 'none',
+                    }}>
+                    {displayLabel}
                   </text>
                 )}
               </g>
