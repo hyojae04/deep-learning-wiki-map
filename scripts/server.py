@@ -184,6 +184,8 @@ def source(i: int, scores: np.ndarray, via: str) -> dict:
 
 def retrieve(question: str) -> tuple[list[dict], str]:
     """O(N) argpartition으로 후보를 추린 뒤 top-3 + 1위 페이지 링크 확장을 수행한다."""
+    if len(chunks) == 0 or emb.shape[0] == 0:
+        return [], ""
     q = np.frombuffer(encode_query(question.strip()), dtype=np.float32)
     scores = emb @ q  # 정규화된 벡터의 내적 = 코사인 유사도
 

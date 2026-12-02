@@ -36,6 +36,7 @@ from workspace_util import (  # noqa: E402
     get_active_wiki_dir,
     get_default_wiki_dir,
     get_embedding_model_name,
+    get_workspace_cache_dir,
     set_active_wiki_dir,
 )
 
@@ -126,6 +127,8 @@ def find_related_concepts(
     if norm > 0:
         q = q / norm
 
+    if len(chunks) == 0 or emb.shape[0] == 0:
+        return [], []
     scores = emb @ q
     by_id = {n["id"]: n for n in data["nodes"]}
     first_snippet: dict[str, str] = {}
@@ -668,6 +671,15 @@ def commit_wiki_page(
     idx_dir.mkdir(exist_ok=True)
     np.save(idx_dir / "embeddings.npy", updated_emb)
     (idx_dir / "chunks.json").write_text(json.dumps(updated_chunks, ensure_ascii=False), encoding="utf-8")
+    # 현재 활성 위키 폴더의 독립 캐시에도 동기화해 폴더 전환 후 복귀 시 재임베딩 방지
+    cache_dir = get_workspace_cache_dir(get_active_wiki_dir())
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    np.save(cache_dir / "embeddings.npy", updated_emb)
+    (cache_dir / "chunks.json").write_text(json.dumps(updated_chunks, ensure_ascii=False), encoding="utf-8")
+    (cache_dir / "model_meta.json").write_text(
+        json.dumps({"model": MODEL_NAME, "dim": emb_dim}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
     # 새 노드의 실제 임베딩 2D 좌표(embPos)도 함께 갱신 (여러 페이지를 연속 반영할 땐 마지막에 한 번만)
     if relayout:
@@ -1031,6 +1043,15 @@ def delete_wiki_page(
     idx_dir.mkdir(exist_ok=True)
     np.save(idx_dir / "embeddings.npy", updated_emb)
     (idx_dir / "chunks.json").write_text(json.dumps(updated_chunks, ensure_ascii=False), encoding="utf-8")
+    # 현재 활성 위키 폴더의 독립 캐시에도 동기화해 폴더 전환 후 복귀 시 재임베딩 방지
+    cache_dir = get_workspace_cache_dir(get_active_wiki_dir())
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    np.save(cache_dir / "embeddings.npy", updated_emb)
+    (cache_dir / "chunks.json").write_text(json.dumps(updated_chunks, ensure_ascii=False), encoding="utf-8")
+    (cache_dir / "model_meta.json").write_text(
+        json.dumps({"model": MODEL_NAME, "dim": emb_dim}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
     summary = {
         "deletedId": page_id,

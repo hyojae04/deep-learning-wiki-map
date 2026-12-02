@@ -86,6 +86,7 @@ def attach_embedding_layout(data: dict, chunks: list[dict], emb: np.ndarray) -> 
 
     node_indices, page_vecs = compute_page_embeddings(nodes, chunks, emb)
     if not node_indices:
+        data["embEdges"] = []
         return data
 
     coords = project_2d(page_vecs)

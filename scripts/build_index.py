@@ -25,6 +25,7 @@ from workspace_util import (  # noqa: E402
     format_passage,
     get_active_wiki_dir,
     get_embedding_model_name,
+    get_workspace_cache_dir,
 )
 
 DEFAULT_WIKI = get_active_wiki_dir()
@@ -89,11 +90,10 @@ def wiki_documents(wiki_dir: Path) -> list[dict]:
     return out
 
 
-def load_existing_cache() -> tuple[dict[str, np.ndarray], int | None]:
-    """기존 색인에서 해시 → 임베딩 매핑을 읽어 증분 색인에 재사용한다. 모델이 바뀌면 캐시를 무효화한다."""
-    emb_path = OUT / "embeddings.npy"
-    chunks_path = OUT / "chunks.json"
-    meta_path = OUT / "model_meta.json"
+def _load_cache_from(cache_dir: Path) -> tuple[dict[str, np.ndarray], int | None]:
+    emb_path = cache_dir / "embeddings.npy"
+    chunks_path = cache_dir / "chunks.json"
+    meta_path = cache_dir / "model_meta.json"
     if not (emb_path.exists() and chunks_path.exists() and meta_path.exists()):
         return {}, None
     try:
@@ -113,6 +113,28 @@ def load_existing_cache() -> tuple[dict[str, np.ndarray], int | None]:
         return {}, None
 
 
+def load_existing_cache(wiki_dir: Path) -> tuple[dict[str, np.ndarray], int | None]:
+    """폴더별 캐시(index/cache/<hash>)와 현재 활성 색인(index/)에서 해시 → 임베딩을 병합 재사용한다."""
+    merged: dict[str, np.ndarray] = {}
+    dim: int | None = None
+    for d in (OUT, get_workspace_cache_dir(wiki_dir)):
+        part, part_dim = _load_cache_from(d)
+        if part_dim and dim is None:
+            dim = part_dim
+        merged.update(part)
+    return merged, dim
+
+
+def save_index_files(target_dir: Path, emb: np.ndarray, docs: list[dict], emb_dim: int) -> None:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    np.save(target_dir / "embeddings.npy", emb)
+    (target_dir / "chunks.json").write_text(json.dumps(docs, ensure_ascii=False), encoding="utf-8")
+    (target_dir / "model_meta.json").write_text(
+        json.dumps({"model": MODEL, "dim": emb_dim}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description="위키 문서 전체 임베딩 RAG 색인 생성(증분 지원)")
     parser.add_argument("wiki_dir", nargs="?", default=str(DEFAULT_WIKI), help="위키 폴더 경로")
@@ -123,10 +145,18 @@ def main():
     if not wiki_dir.exists():
         raise SystemExit(f"위키 폴더를 찾지 못했습니다: {wiki_dir}")
 
+    cache_dir = get_workspace_cache_dir(wiki_dir)
     docs = wiki_documents(wiki_dir)
-    assert docs, "임베딩할 위키 문서가 없습니다"
+    if not docs:
+        _, cached_dim = ({}, None) if args.force else load_existing_cache(wiki_dir)
+        emb_dim = cached_dim or 1024
+        emb = np.empty((0, emb_dim), dtype=np.float32)
+        save_index_files(OUT, emb, [], emb_dim)
+        save_index_files(cache_dir, emb, [], emb_dim)
+        print(f"빈 위키 폴더: 빈 색인 저장 ({OUT}/embeddings.npy {emb.shape}, chunks.json)")
+        return
 
-    cache, cached_dim = ({}, None) if args.force else load_existing_cache()
+    cache, cached_dim = ({}, None) if args.force else load_existing_cache(wiki_dir)
     to_encode_idx = [i for i, c in enumerate(docs) if c["hash"] not in cache]
     reused = len(docs) - len(to_encode_idx)
     print(f"모델: {MODEL} | 문서 {len(docs)}개 (캐시 재사용 {reused}개 · 신규 임베딩 {len(to_encode_idx)}개)")
@@ -159,14 +189,9 @@ def main():
 
     emb = np.ascontiguousarray(emb, dtype=np.float32)
     assert emb.shape == (len(docs), emb_dim) and np.allclose(np.linalg.norm(emb[:5], axis=1), 1, atol=1e-3)
-    OUT.mkdir(exist_ok=True)
-    np.save(OUT / "embeddings.npy", emb)
-    (OUT / "chunks.json").write_text(json.dumps(docs, ensure_ascii=False), encoding="utf-8")
-    (OUT / "model_meta.json").write_text(
-        json.dumps({"model": MODEL, "dim": emb_dim}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    print(f"저장: {OUT}/embeddings.npy {emb.shape}, chunks.json")
+    save_index_files(OUT, emb, docs, emb_dim)
+    save_index_files(cache_dir, emb, docs, emb_dim)
+    print(f"저장: {OUT}/embeddings.npy {emb.shape}, chunks.json (폴더 캐시 동기화 완료)")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 """크로스 플랫폼(macOS / Windows / Linux) 위키 폴더 경로 해석 및 설정 관리."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,12 @@ DEFAULT_EMBEDDING_MODEL = "nlpai-lab/KURE-v1"
 SIMILARITY_THRESHOLD = 0.50
 # 임베딩 색인·그래프·사용자 검색에서 모두 제외할 noindex 문서(파일명 stem 기준)
 NOINDEX_PAGES: set[str] = {"index", "log", "영상학습로드맵"}
+
+
+def get_workspace_cache_dir(wiki_dir: Path) -> Path:
+    """위키 폴더 경로별 독립 임베딩 캐시 디렉터리(index/cache/<hash>)를 반환한다."""
+    key = hashlib.sha256(str(wiki_dir.expanduser().resolve()).encode("utf-8")).hexdigest()[:16]
+    return ROOT / "index" / "cache" / key
 
 
 def get_embedding_model_name() -> str:
