@@ -15,7 +15,7 @@ DEFAULT_EMBEDDING_MODEL = "nlpai-lab/KURE-v1"
 # RAG 검색 및 PDF 연관 개념 탐색에서 공통으로 사용하는 코사인 유사도 하한 임계값
 SIMILARITY_THRESHOLD = 0.50
 # 임베딩 색인·그래프·사용자 검색에서 모두 제외할 noindex 문서(파일명 stem 기준)
-NOINDEX_PAGES: set[str] = {"index", "log", "영상학습로드맵"}
+NOINDEX_PAGES: set[str] = {"index", "log", "영상학습로드맵", "용어사전"}
 
 
 def get_workspace_cache_dir(wiki_dir: Path) -> Path:

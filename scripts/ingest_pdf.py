@@ -513,22 +513,21 @@ def commit_wiki_page(
     """생성된 위키 문서를 디스크(wiki_uploads, public/data.json, public/bodies, index/)에 증분 반영한다.
     file_text: 위키 파일에 쓸 전체 텍스트(frontmatter 포함). bodies·청크에는 markdown(본문)만 쓴다.
     source=None: 기존 페이지 보강이므로 노드의 출처 표시(source/summaryFile)를 바꾸지 않는다."""
-    # 1. 마크다운 원본 보관 (PDF는 <제목>_자료요약.md 형식으로 트래킹)
+    # 1. 현재 선택된 활성 위키 폴더에 마크다운 저장 (PDF는 <제목>_자료요약.md 형식으로 트래킹)
     safe_name = re.sub(r'[\\/:*?"<>|]+', "_", page_id).strip() or "untitled"
     summary_filename = filename or (f"{safe_name}_자료요약.md" if source == "pdf" else f"{safe_name}.md")
     file_text = file_text or markdown
-    uploads_dir = ROOT / "wiki_uploads"
-    uploads_dir.mkdir(exist_ok=True)
-    saved_path = uploads_dir / summary_filename
-    saved_path.write_text(file_text, encoding="utf-8")
 
     active_wiki = get_active_wiki_dir()
     if wiki_path is not None:
-        wiki_path.write_text(file_text, encoding="utf-8")
-    elif active_wiki.exists():
+        saved_path = wiki_path
+        saved_path.parent.mkdir(parents=True, exist_ok=True)
+        saved_path.write_text(file_text, encoding="utf-8")
+    else:
         local_wiki_dir = active_wiki / kind
         local_wiki_dir.mkdir(parents=True, exist_ok=True)
-        (local_wiki_dir / summary_filename).write_text(file_text, encoding="utf-8")
+        saved_path = local_wiki_dir / summary_filename
+        saved_path.write_text(file_text, encoding="utf-8")
 
     # 2. 노드 추가 또는 갱신
     nodes: list[dict] = list(data["nodes"])
@@ -690,12 +689,17 @@ def commit_wiki_page(
         except Exception:
             pass
 
+    try:
+        saved_display = str(saved_path.relative_to(ROOT))
+    except ValueError:
+        saved_display = str(saved_path)
+
     summary = {
         "node": node,
         "linkedIds": sorted(linked_targets),
         "edgesAdded": edges_added,
         "chunksAdded": len(new_chunks),
-        "savedPath": str(saved_path.relative_to(ROOT)),
+        "savedPath": saved_display,
     }
     return updated_data, updated_emb, updated_chunks, summary
 

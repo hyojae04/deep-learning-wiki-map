@@ -121,7 +121,7 @@ export function PageDetail({
         <VStack gap={3}>
           <Heading level={3}>"{n.title}" 문서를 삭제할까요?</Heading>
           <Text>
-            웹 위키 그래프·RAG 검색 색인뿐만 아니라 로컬 마크다운 파일(`wiki_uploads/` 및 `study-wiki/wiki/`)에서도 함께 삭제됩니다. 이 작업은 되돌릴 수 없습니다.
+            웹 위키 그래프·RAG 검색 색인뿐만 아니라 선택한 위키 폴더의 로컬 마크다운 파일도 함께 삭제됩니다. 이 작업은 되돌릴 수 없습니다.
           </Text>
           {deleteError && <Text type="supporting" color="accent">{deleteError}</Text>}
           <HStack gap={2} hAlign="end">

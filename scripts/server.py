@@ -168,6 +168,8 @@ class IngestQuery(BaseModel):
 # 이 점수(코사인 유사도) 미만인 문서는 근거로 쓰지도 보여 주지도 않는다.
 # 30문항 평가셋에서 정답 문서 최저 0.501, 무관한 질문의 1위 문서 0.41~0.48로 0.50이 경계가 된다.
 MISSING_SCORE_THRESHOLD = SIMILARITY_THRESHOLD
+# LLM 컨텍스트에 문서당 전달할 최대 글자 수 (위키 95% 분위 ~2,150토큰 ≈ 4,500자 수용, 최대 6문서 × 5,000자)
+CONTEXT_CHAR_LIMIT = 5000
 STOPWORDS = {"뭐야", "무엇", "무엇인가", "어디에", "어떻게", "왜", "알려줘", "설명해줘", "설명", "차이", "비교", "정의", "예시", "실제로", "쓰여", "사용"}
 
 
@@ -228,7 +230,7 @@ def retrieve(question: str) -> tuple[list[dict], str]:
 
     sources = [source(i, scores, via) for i, via in picked]
     context = "\n\n".join(
-        f"[{idx}] ({s['title']}) {chunks[i]['text'][:2500]}"
+        f"[{idx}] ({s['title']}) {chunks[i]['text'][:CONTEXT_CHAR_LIMIT]}"
         for idx, ((i, _), s) in enumerate(zip(picked, sources), 1)
     )
     return sources, context

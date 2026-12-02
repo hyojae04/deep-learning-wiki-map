@@ -6,3 +6,5 @@ index
 .DS_Store
 __pycache__/
 *.pyc
+wiki_uploads/
+.gstack/
