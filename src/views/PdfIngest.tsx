@@ -1,6 +1,7 @@
-import {useRef, useState} from 'react';
-import {FileUp} from 'lucide-react';
+import {useEffect, useRef, useState} from 'react';
+import {FileUp, Plus} from 'lucide-react';
 import {Button} from '@astryxdesign/core/Button';
+import {Divider} from '@astryxdesign/core/Divider';
 import {Heading} from '@astryxdesign/core/Heading';
 import {HStack} from '@astryxdesign/core/HStack';
 import {Icon} from '@astryxdesign/core/Icon';
@@ -10,7 +11,7 @@ import {Table, pixel} from '@astryxdesign/core/Table';
 import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {VStack} from '@astryxdesign/core/VStack';
-import type {Wiki, WikiNode} from '../lib/data';
+import type {Subject, Wiki, WikiNode} from '../lib/data';
 import {apiAuthHeaders} from '../lib/apiKey';
 import {WikiMarkdown} from './panels';
 
@@ -33,6 +34,14 @@ const KIND_OPTIONS = [
   {value: 'courses', label: '강의 노트 (courses)'},
 ];
 
+const SEMESTER_OPTIONS = [
+  {value: '1-1', label: '1학년 1학기 (1-1)'},
+  {value: '1-2', label: '1학년 2학기 (1-2)'},
+  {value: '2-1', label: '2학년 1학기 (2-1)'},
+  {value: '2-2', label: '2학년 2학기 (2-2)'},
+  {value: '기타', label: '기타 / 공통'},
+];
+
 export default function PdfIngestPanel({
   wiki,
   onOpen,
@@ -45,17 +54,55 @@ export default function PdfIngestPanel({
   const inputRef = useRef<HTMLInputElement>(null);
   const [files, setFiles] = useState<File[]>([]);
   const [title, setTitle] = useState('');
+  const [subjects, setSubjects] = useState<Subject[]>(wiki.subjects);
   const [subject, setSubject] = useState<string | null>(null);
+  const [addingSubject, setAddingSubject] = useState(false);
+  const [newSubjectLabel, setNewSubjectLabel] = useState('');
+  const [newSubjectSemester, setNewSubjectSemester] = useState<string>('2-2');
+  const [creatingSubject, setCreatingSubject] = useState(false);
   const [kind, setKind] = useState<string>('concepts');
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [results, setResults] = useState<IngestResult[]>([]);
 
-  const subjectOptions = wiki.subjects.map(s => ({value: s.id, label: `${s.label} (${s.semester})`}));
+  useEffect(() => {
+    setSubjects(wiki.subjects);
+  }, [wiki.subjects]);
+
+  const subjectOptions = subjects.map(s => ({value: s.id, label: `${s.label} (${s.semester})`}));
+
+  const handleCreateSubject = async () => {
+    const label = newSubjectLabel.trim();
+    if (!label || creatingSubject) return;
+    setCreatingSubject(true);
+    setError(null);
+    try {
+      const r = await fetch('/api/subjects', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({label, semester: newSubjectSemester || '기타'}),
+      });
+      const payload = await r.json();
+      if (!r.ok) throw new Error(payload?.detail || `서버 응답 ${r.status}`);
+      const created = payload.subject as Subject;
+      if (Array.isArray(payload.subjects)) setSubjects(payload.subjects as Subject[]);
+      else setSubjects(prev => (prev.some(s => s.id === created.id) ? prev : [...prev, created]));
+      setSubject(created.id);
+      setNewSubjectLabel('');
+      setAddingSubject(false);
+    } catch (e) {
+      setError(`새 과목 추가에 실패했습니다 (${String(e)}).`);
+    } finally {
+      setCreatingSubject(false);
+    }
+  };
 
   const handleSubmit = async () => {
-    if (!files.length || busy) return;
+    if (!files.length || !subject || busy) {
+      if (!subject) setError('업로드할 PDF의 과목을 먼저 선택하거나 새 과목을 추가해 주세요.');
+      return;
+    }
     setBusy(true);
     setError(null);
     setResults([]);
@@ -67,8 +114,8 @@ export default function PdfIngestPanel({
         const params = new URLSearchParams({
           filename: f.name,
           kind: kind || 'concepts',
+          subject,
         });
-        if (subject) params.set('subject', subject);
         if (files.length === 1 && title.trim()) params.set('title', title.trim());
 
         const r = await fetch(`/api/ingest/pdf?${params.toString()}`, {
@@ -149,23 +196,74 @@ export default function PdfIngestPanel({
           />
         )}
 
-        <Selector
-          label="과목 (선택)"
-          placeholder="비우면 연관 개념에서 과목 자동 추론"
-          hasClear
-          hasSearch
-          options={subjectOptions}
-          value={subject}
-          onChange={setSubject}
-          isDisabled={busy}
-          width="100%"
-        />
+        <VStack gap={1.5}>
+          <Selector
+            label="과목 (필수)"
+            placeholder="과목을 반드시 선택하세요"
+            hasClear
+            hasSearch
+            options={subjectOptions}
+            value={subject}
+            onChange={v => {
+              setSubject(v);
+              if (v) setError(null);
+            }}
+            isDisabled={busy}
+            width="100%"
+          />
+          <HStack hAlign="between" vAlign="center">
+            <Text type="supporting" color="secondary">
+              {subject ? '선택한 과목으로 문서가 분류됩니다.' : '목록에 원하는 과목이 없으면 직접 추가할 수 있습니다.'}
+            </Text>
+            <Button
+              label={addingSubject ? '닫기' : '새 과목 추가'}
+              variant="ghost"
+              size="sm"
+              icon={addingSubject ? undefined : <Icon icon={Plus} size="sm" />}
+              isDisabled={busy}
+              onClick={() => setAddingSubject(v => !v)}
+            />
+          </HStack>
+          {addingSubject && (
+            <VStack gap={1.5}>
+              <Divider />
+              <TextInput
+                label="새 과목명"
+                placeholder="예: 운영체제, 컴퓨터네트워크"
+                value={newSubjectLabel}
+                onChange={setNewSubjectLabel}
+                onEnter={handleCreateSubject}
+                isDisabled={creatingSubject || busy}
+                width="100%"
+              />
+              <HStack gap={1.5} vAlign="end">
+                <Selector
+                  label="학기 / 학년"
+                  options={SEMESTER_OPTIONS}
+                  value={newSubjectSemester}
+                  onChange={v => { if (v) setNewSubjectSemester(v); }}
+                  isDisabled={creatingSubject || busy}
+                  width="100%"
+                />
+                <Button
+                  label={creatingSubject ? '추가 중…' : '과목 추가'}
+                  variant="secondary"
+                  size="sm"
+                  isLoading={creatingSubject}
+                  isDisabled={!newSubjectLabel.trim() || creatingSubject || busy}
+                  onClick={handleCreateSubject}
+                />
+              </HStack>
+              <Divider />
+            </VStack>
+          )}
+        </VStack>
 
         <Selector
           label="문서 종류"
           options={KIND_OPTIONS}
           value={kind}
-          onChange={setKind}
+          onChange={v => { if (v) setKind(v); }}
           isDisabled={busy}
           width="100%"
         />
@@ -174,7 +272,7 @@ export default function PdfIngestPanel({
           label={busy ? (progress ?? 'PDF 분석 및 위키 연결 중…') : `PDF ${files.length || 1}개 자료요약 및 노란색 노드 추가`}
           variant="primary"
           isLoading={busy}
-          isDisabled={!files.length || busy}
+          isDisabled={!files.length || !subject || busy}
           width="100%"
           onClick={handleSubmit}
         />

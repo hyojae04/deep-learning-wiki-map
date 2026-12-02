@@ -34,7 +34,7 @@ import SubjectMap, { PairDetail, PairTable, useSubjectLinks } from '../views/Sub
 import GlossaryView from '../views/GlossaryView';
 import { PageDetail, PageLink, TermDetail } from '../views/panels';
 import type { SearchRequest } from '../views/types';
-import AskBar, { type RagHit } from '../views/AskBar';
+import AskBar, { type AskBarHandle, type RagHit } from '../views/AskBar';
 import PdfIngestPanel from '../views/PdfIngest';
 
 type View = 'wiki' | 'subject' | 'glossary';
@@ -282,6 +282,8 @@ export default function Explorer() {
   const [subject, setSubject] = useState<string | null>(null);
   const [focusId, setFocusId] = useState<string | null>(null);
   const [ragHits, setRagHits] = useState<RagHit[]>([]);
+  const [ragTurnCount, setRagTurnCount] = useState(0);
+  const askBarRef = useRef<AskBarHandle>(null);
   const [isPanelOpen, setPanelOpen] = useState(true);
   const [isNavCollapsed, setNavCollapsed] = useState(false);
   const [apiKeyOpen, setApiKeyOpen] = useState(false);
@@ -303,6 +305,7 @@ export default function Explorer() {
 
   const setStatus = useCallback((s: string | null) => { statusRef.current?.set(s); }, []);
   const openPanel = useCallback(() => setPanelOpen(true), []);
+  const clearDetail = useCallback(() => setDetail(null), []);
   const clearFocus = useCallback(() => { setFocusId(null); setRagHits([]); }, []);
   const handleRagHits = useCallback((hits: RagHit[]) => {
     setRagHits(hits);
@@ -634,14 +637,32 @@ export default function Explorer() {
                   </HStack>
                 )}
               </HStack>
-              {wiki && <AskBar wiki={wiki} onOpen={openPage} onDetail={handleDetail} onRagHits={handleRagHits} />}
+              {wiki && (
+                <AskBar
+                  ref={askBarRef}
+                  wiki={wiki}
+                  onOpen={openPage}
+                  onDetail={handleDetail}
+                  onClearDetail={clearDetail}
+                  onRagHits={handleRagHits}
+                  onSessionCount={setRagTurnCount}
+                />
+              )}
             </VStack>
           </LayoutContent>
         }
         end={
           isPanelOpen ? (
-            <LayoutPanel width={400} hasDivider padding={3} label="자세히" >
-              <HStack hAlign="end">
+            <LayoutPanel width={400} hasDivider padding={3} label="자세히">
+              <HStack hAlign={ragTurnCount > 0 && detail?.key !== 'rag-session' ? 'between' : 'end'} vAlign="center">
+                {ragTurnCount > 0 && detail?.key !== 'rag-session' && (
+                  <Button
+                    label={`← RAG 대화 (${ragTurnCount})`}
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => askBarRef.current?.openSession()}
+                  />
+                )}
                 <IconButton label="설명 패널 접기" tooltip="설명 패널 접기" variant="ghost" size="sm"
                   icon={<Icon icon="chevronsRight" />} onClick={() => setPanelOpen(false)} />
               </HStack>

@@ -29,6 +29,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from workspace_util import (  # noqa: E402
+    SIMILARITY_THRESHOLD,
     WORKSPACE_CONFIG,
     format_passage,
     format_query,
@@ -142,10 +143,12 @@ def find_related_concepts(
         if sc > best_score_by_page.get(page, -1.0):
             best_score_by_page[page] = sc
 
-    # 본문에 직접 등장하는 기존 개념명에도 가산점 부여
+    # 본문에 직접 등장하는 기존 개념명에도 가산점 부여 (RAG와 동일한 유사도 임계값 0.50 미만은 제외)
     lower_pdf = pdf_text.lower()
     candidates: list[dict] = []
     for page_id, sc in best_score_by_page.items():
+        if sc < SIMILARITY_THRESHOLD:
+            continue
         node = by_id.get(page_id)
         if not node:
             continue
@@ -462,6 +465,29 @@ def chunks_from_markdown(page_id: str, title: str, markdown: str) -> list[dict]:
     }]
 
 
+def make_subject_id(label: str, semester: str = "") -> str:
+    """과목명과 학기(예: '2-2', '운영체제')로 위키 표준 과목 ID('2-2_운영체제')를 생성한다."""
+    clean_label = re.sub(r'[\\/:*?"<>|#\[\]]+', "", label).strip()
+    clean_label = re.sub(r"\s+", "_", clean_label)
+    sem = semester.strip()
+    if sem and sem != "기타":
+        return f"{sem}_{clean_label}"
+    return clean_label
+
+
+def ensure_subject(data: dict, subject_id: str, label: str = "", semester: str = "") -> dict:
+    """data['subjects']에 과목이 없으면 새로 등록하고 해당 과목 항목을 반환한다."""
+    sid = subject_id.strip()
+    for s in data["subjects"]:
+        if s["id"] == sid:
+            return s
+    resolved_sem = semester.strip() or (sid.split("_", 1)[0] if "_" in sid else "기타")
+    resolved_label = label.strip() or (sid.split("_", 1)[1].replace("_", " ") if "_" in sid else sid)
+    entry = {"id": sid, "label": resolved_label, "semester": resolved_sem, "pages": 0}
+    data["subjects"].append(entry)
+    return entry
+
+
 def commit_wiki_page(
     *,
     page_id: str,
@@ -508,8 +534,12 @@ def commit_wiki_page(
     bodies_dir.mkdir(parents=True, exist_ok=True)
 
     valid_subject_ids = {s["id"] for s in data["subjects"]}
+    for s in subjects:
+        if s and s not in valid_subject_ids:
+            ensure_subject(data, s)
+            valid_subject_ids.add(s)
     subjects = [s for s in subjects if s in valid_subject_ids]
-    years = {s[0] for s in subjects if s}
+    years = {s[0] for s in subjects if s and s[0] in ("1", "2")}
     year = "both" if len(years) > 1 else (next(iter(years)) if years else "none")
     added_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -548,7 +578,7 @@ def commit_wiki_page(
 
     (bodies_dir / f"{body_idx}.md").write_text(markdown, encoding="utf-8")
 
-    # 3. 위키링크 + 임베딩 연관 개념(유사도 >= 0.78)으로 그래프 엣지 생성
+    # 3. 위키링크 + 임베딩 연관 개념(RAG와 동일한 유사도 >= SIMILARITY_THRESHOLD)으로 그래프 엣지 생성
     edge_set = {tuple(sorted((e["source"], e["target"]))) for e in data["edges"]}
     before_edges = len(edge_set)
 
@@ -558,9 +588,9 @@ def commit_wiki_page(
         if target in by_id and target != page_id:
             linked_targets.add(target)
 
-    # 마크다운에 충분히 안 묶였더라도 임베딩 유사도가 높은 상위 개념 자동 연결
+    # 마크다운에 충분히 안 묶였더라도 임베딩 유사도가 임계값(0.50) 이상인 상위 개념 자동 연결
     for r in related[:5]:
-        if r["id"] in by_id and r["id"] != page_id and r["score"] >= 0.58:
+        if r["id"] in by_id and r["id"] != page_id and r["score"] >= SIMILARITY_THRESHOLD:
             linked_targets.add(r["id"])
 
     for t in linked_targets:
@@ -824,7 +854,7 @@ async def ingest_pdf_concepts_async(
                 if note:
                     notes_out.append(f"{c['name']}: {note}")
                 _, body = split_front(md)
-                subjects = [subject] if subject else inferred
+                subjects = [subject] if subject else []
                 tags = c["tags"] or [s.split("_", 1)[-1] for s in subjects]
                 front = "\n".join([
                     f"tags: [{', '.join(tags)}]",

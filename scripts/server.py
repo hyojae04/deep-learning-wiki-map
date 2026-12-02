@@ -33,17 +33,19 @@ from ingest_pdf import (  # noqa: E402
     DEFAULT_WIKI_DIR,
     commit_wiki_page,
     delete_wiki_page,
+    ensure_subject,
     extract_pdf_text,
     find_related_concepts,
     generate_query_wiki_markdown_async,
     ingest_pdf_concepts_async,
     generate_wiki_markdown_async,
     get_active_wiki_dir,
+    make_subject_id,
     set_active_wiki_dir,
     supports_temperature,
 )
 
-from workspace_util import NOINDEX_PAGES, format_query, get_embedding_model_name  # noqa: E402
+from workspace_util import NOINDEX_PAGES, SIMILARITY_THRESHOLD, format_query, get_embedding_model_name  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")  # OPENAI_API_KEY, OPENAI_MODEL — 키는 이 서버만 읽고 웹 화면으로 보내지 않는다
@@ -123,8 +125,37 @@ def encode_query(question: str) -> bytes:
     return vec.tobytes()
 
 
+class HistoryMessage(BaseModel):
+    role: str = Field(pattern="^(user|assistant)$")
+    content: str = Field(min_length=1, max_length=4000)
+
+
 class Ask(BaseModel):
     question: str = Field(min_length=1, max_length=500)
+    history: list[HistoryMessage] = Field(default_factory=list, max_length=20)
+
+
+FOLLOWUP_HINTS = ("그거", "이거", "저거", "그럼", "그러면", "아까", "방금", "위에서", "앞에서", "더 자세히", "예시", "차이", "비교")
+
+
+def build_retrieval_query(question: str, history: list[HistoryMessage]) -> str:
+    """짧은 후속 질문이나 지시어가 포함된 경우 직전 사용자 질문 맥락을 보강해 검색한다."""
+    q = question.strip()
+    prev_users = [m.content.strip() for m in history if m.role == "user" and m.content.strip()]
+    if not prev_users:
+        return q
+    if len(q) <= 14 or any(h in q for h in FOLLOWUP_HINTS):
+        return f"{prev_users[-1]} {q}"
+    return q
+
+
+def build_chat_messages(question: str, context: str, history: list[HistoryMessage]) -> list[dict[str, str]]:
+    msgs: list[dict[str, str]] = [{"role": "system", "content": SYSTEM}]
+    for m in history[-8:]:
+        if m.role in ("user", "assistant") and m.content.strip():
+            msgs.append({"role": m.role, "content": m.content.strip()[:1500]})
+    msgs.append({"role": "user", "content": f"[근거]\n{context}\n\n[질문] {question}"})
+    return msgs
 
 
 class IngestQuery(BaseModel):
@@ -136,7 +167,7 @@ class IngestQuery(BaseModel):
 
 # 이 점수(코사인 유사도) 미만인 문서는 근거로 쓰지도 보여 주지도 않는다.
 # 30문항 평가셋에서 정답 문서 최저 0.501, 무관한 질문의 1위 문서 0.41~0.48로 0.50이 경계가 된다.
-MISSING_SCORE_THRESHOLD = 0.50
+MISSING_SCORE_THRESHOLD = SIMILARITY_THRESHOLD
 STOPWORDS = {"뭐야", "무엇", "무엇인가", "어디에", "어떻게", "왜", "알려줘", "설명해줘", "설명", "차이", "비교", "정의", "예시", "실제로", "쓰여", "사용"}
 
 
@@ -215,7 +246,8 @@ def health():
 
 @app.post("/api/ask")
 async def ask(req: Ask, request: Request):
-    sources, context = await asyncio.to_thread(retrieve, req.question)
+    retrieval_q = build_retrieval_query(req.question, req.history)
+    sources, context = await asyncio.to_thread(retrieve, retrieval_q)
     client, model_name = resolve_llm_config(request)
     if client is None:
         return {
@@ -228,10 +260,7 @@ async def ask(req: Ask, request: Request):
     try:
         ask_kwargs: dict[str, Any] = {
             "model": model_name,
-            "messages": [
-                {"role": "system", "content": SYSTEM},
-                {"role": "user", "content": f"[근거]\n{context}\n\n[질문] {req.question}"},
-            ],
+            "messages": build_chat_messages(req.question, context, req.history),
         }
         if supports_temperature(model_name):
             ask_kwargs["temperature"] = 0.2
@@ -254,7 +283,8 @@ async def ask(req: Ask, request: Request):
 
 @app.post("/api/ask/stream")
 async def ask_stream(req: Ask, request: Request):
-    sources, context = await asyncio.to_thread(retrieve, req.question)
+    retrieval_q = build_retrieval_query(req.question, req.history)
+    sources, context = await asyncio.to_thread(retrieve, retrieval_q)
     client, model_name = resolve_llm_config(request)
 
     async def gen():
@@ -270,10 +300,7 @@ async def ask_stream(req: Ask, request: Request):
             stream_kwargs: dict[str, Any] = {
                 "model": model_name,
                 "stream": True,
-                "messages": [
-                    {"role": "system", "content": SYSTEM},
-                    {"role": "user", "content": f"[근거]\n{context}\n\n[질문] {req.question}"},
-                ],
+                "messages": build_chat_messages(req.question, context, req.history),
             }
             if supports_temperature(model_name):
                 stream_kwargs["temperature"] = 0.2
@@ -319,6 +346,29 @@ def _rebuild_graph_index(new_data: dict, new_chunks: list[dict], new_emb: np.nda
     encode_query.cache_clear()
 
 
+class CreateSubject(BaseModel):
+    label: str = Field(min_length=1, max_length=80)
+    semester: str = Field(default="기타", max_length=20)
+
+
+@app.post("/api/subjects")
+async def create_subject(req: CreateSubject):
+    label = req.label.strip()
+    semester = req.semester.strip() or "기타"
+    if not label:
+        raise HTTPException(status_code=400, detail="과목명을 입력해 주세요.")
+    sid = make_subject_id(label, semester)
+    if not sid:
+        raise HTTPException(status_code=400, detail="유효한 과목명을 입력해 주세요.")
+    async with _ingest_lock:
+        entry = ensure_subject(data, sid, label=label, semester=semester)
+        (ROOT / "public" / "data.json").write_text(
+            json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+    return {"subject": entry, "subjects": data["subjects"]}
+
+
 @app.post("/api/ingest/pdf")
 async def ingest_pdf(
     request: Request,
@@ -329,6 +379,9 @@ async def ingest_pdf(
 ):
     if kind not in ("concepts", "courses"):
         raise HTTPException(status_code=400, detail="kind는 'concepts' 또는 'courses'만 허용됩니다.")
+    subject = subject.strip()
+    if not subject:
+        raise HTTPException(status_code=400, detail="과목을 반드시 선택하거나 새 과목을 추가해 주세요.")
     pdf_bytes = await request.body()
     if not pdf_bytes:
         raise HTTPException(status_code=400, detail="PDF 파일 데이터가 비어 있습니다.")
@@ -342,6 +395,7 @@ async def ingest_pdf(
 
     title_hint = title.strip() or Path(filename).stem
     async with _ingest_lock:
+        ensure_subject(data, subject)
         client, model_name = resolve_llm_config(request)
         # 개념 문서 + LLM 사용 가능: 사서 매뉴얼 방식(전체 읽기 → 개념 분해 → 기존 개념 보강/새 개념 생성)
         if kind == "concepts" and client is not None:
@@ -364,10 +418,10 @@ async def ingest_pdf(
                 }
             # 개념을 하나도 못 뽑았으면 아래 단일 자료요약 방식으로 진행
 
-        related, inferred_subjects = await asyncio.to_thread(
+        related, _ = await asyncio.to_thread(
             find_related_concepts, pdf_text, title_hint, model, emb, chunks, data
         )
-        subjects = [subject] if subject else inferred_subjects
+        subjects = [subject]
         md, used_llm, note = await generate_wiki_markdown_async(
             title_hint, filename, pdf_text, related, client, model_name
         )
