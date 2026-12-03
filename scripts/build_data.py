@@ -268,6 +268,28 @@ def build(wiki_dir: Path, sync_public: bool = False) -> dict:
                 "pageHits": max(1, n["degree"]),
                 "keywords": extract_keywords(bodies[wid]),
             })
+        # 용어사전.md가 없는 일반 프로젝트 폴더에서도 서로 다른 폴더에 같은 개념 파일명이 있으면 자동으로 동음이의어 후보 구성
+        by_stem: dict[str, list[dict]] = {}
+        generic_stems = {"readme", "index", "changelog", "license", "todo", "notes", "summary"}
+        for n in nodes.values():
+            stem = Path(n.get("relPath", n["id"])).stem
+            if stem.lower() in generic_stems or len(stem) < 2:
+                continue
+            by_stem.setdefault(stem.lower(), []).append(n)
+        for group in by_stem.values():
+            if len(group) < 2:
+                continue
+            term = Path(group[0].get("relPath", group[0]["id"])).stem
+            senses = []
+            for n in group:
+                where = ", ".join(subject_label(s) for s in n["subjects"]) or n.get("folder") or "루트"
+                meaning = next((l.strip() for l in bodies[n["id"]].splitlines() if l.strip() and not l.startswith("#")), n["title"])[:100]
+                senses.append({"where": where, "meaning": meaning, "pages": [n["id"]]})
+            homonyms.append({
+                "term": term,
+                "note": "자동 감지: 서로 다른 폴더/과목에 같은 이름의 개념 문서가 존재합니다.",
+                "senses": senses,
+            })
 
     existing_word_ids = {w["id"] for w in words}
     for wid, n in nodes.items():

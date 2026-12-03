@@ -846,17 +846,21 @@ async def _chat(client: Any, model_name: str, system: str, user: str, json_mode:
     return (res.choices[0].message.content or "").strip()
 
 
-# ── 같은 개념 · 동음이의어 판정 ─────────────────────────────────────────────
+# ── 같은 개념 · 동음이의어 · 과목 다리 판정 ─────────────────────────────────────
 # 이름이 같거나 임베딩이 가까운 기존 개념을 후보로 고르고, LLM이 same / homonym / related로 판정한다.
-# 45건 실측(동음이의어 26 · 같은 개념 14 · 관련 5): 같은 개념 최저 0.627, 동음이의어 최고 0.583 → 후보 기준 0.62.
+# 45건 실측(동음이의어 26 · 같은 개념 14 · 관련 5): 같은 개념 최저 0.627, 동음이의어 최고 0.583 → 병합 후보 기준 0.62.
+# 과목이 다른 원리 다리(예: 스택↔액티비티 0.541)를 놓치지 않도록 0.52~0.62 구간 타과목 후보도 최대 2건 함께 판정(병합 금지, 다리/동음이의어 전용).
 JUDGE_SIM_THRESHOLD = 0.62
+BRIDGE_SIM_THRESHOLD = 0.52
 MAX_JUDGE_CANDIDATES = 3
+MAX_BRIDGE_CANDIDATES = 2
 
 CONCEPT_JUDGE_PROMPT = """너는 컴퓨터공학 개인 위키 사서다. 강의 PDF에서 뽑은 [새 개념]이 위키의 [기존 문서]와 어떤 관계인지 판정한다.
-- same: 같은 개념이다(이름 표기가 달라도). 기존 문서에 덧붙여 보강하면 된다.
-- homonym: 이름(용어)은 같거나 비슷하지만 가리키는 대상이 다른 동음이의어다. 합치면 안 된다.
+- same: 완전히 같은 대상을 이름 표기만 다르게 쓴 경우다(예: Dropout ↔ 드롭아웃, 결정 트리 ↔ 의사결정 트리, 깊이우선탐색 ↔ 깊이 우선 탐색). 기존 문서에 덧붙여 보강한다.
+- homonym: 이름(용어)은 같거나 비슷하지만 가리키는 대상이 다른 동음이의어다(예: 자료구조 스택 ↔ 메모리 스택 영역, CNN 커널 ↔ OS 커널). 합치면 안 된다.
 - related: 서로 다른 개념이지만 관련이 있다(상위·하위·연결). 합치지 않고 링크한다.
-shared_principle: same이 아닐 때, 두 개념이 같은 원리(예: 둘 다 LIFO로 쌓인다)를 공유하면 그 원리를 한 문장으로, 아니면 빈 문자열.
+주의: '이진 트리 ↔ 트리', 'putExtra() ↔ 인텐트', '버블 정렬 ↔ 정렬', '로지스틱 회귀 ↔ 회귀'처럼 상위 개념과 구체적 하위 개념·특수 알고리즘·API 메서드 관계는 same이 아니라 반드시 related로 판정한다.
+shared_principle: same이 아닐 때, 두 개념이 과목을 넘어 같은 원리(예: 둘 다 LIFO 스택으로 동작, 키→해시로 O(1) 매핑)를 공유하면 그 원리를 한 문장으로, 아니면 빈 문자열.
 JSON 하나만 출력: {"verdict": "same|homonym|related", "reason": "한 문장", "shared_principle": "한 문장 또는 빈 문자열"}"""
 
 
@@ -866,9 +870,18 @@ def _norm_name(name: str) -> str:
 
 
 def concept_candidates(
-    name: str, notes: str, model: SentenceTransformer, emb: np.ndarray, chunks: list[dict], data: dict,
-) -> list[tuple[dict, float, str]]:
-    """판정할 기존 개념 후보: 이름이 같은 개념(항상) + 임베딩 유사도 >= JUDGE_SIM_THRESHOLD인 개념. (노드, 유사도, 본문 앞부분)"""
+    name: str,
+    notes: str,
+    model: SentenceTransformer,
+    emb: np.ndarray,
+    chunks: list[dict],
+    data: dict,
+    subject: str = "",
+) -> list[tuple[dict, float, str, bool]]:
+    """판정할 기존 개념 후보를 반환한다: (노드, 유사도, 본문 앞부분, 병합허용여부).
+    - 병합/동음이의어 후보(can_merge=True): 정규화 이름 일치(항상) + 임베딩 >= JUDGE_SIM_THRESHOLD(0.62), 최대 3개.
+    - 타과목 다리 후보(can_merge=False): 다른 과목이면서 0.52 <= 임베딩 < 0.62, 최대 2개 (same 병합 금지, 다리·동음이의어 판정 전용).
+    """
     concepts = {n["id"]: n for n in data["nodes"] if n.get("kind") == "concepts"}
     first: dict[str, int] = {}
     for i, c in enumerate(chunks):
@@ -879,14 +892,30 @@ def concept_candidates(
     with torch.inference_mode():
         v = model.encode([format_passage(f"# {name}\n{notes}", MODEL_NAME)], normalize_embeddings=True)[0].astype(np.float32)
     key = _norm_name(name)
-    out = []
+    primary: list[tuple[dict, float, str, bool]] = []
+    bridge_only: list[tuple[dict, float, str]] = []
     for pid, i in first.items():
+        node = concepts[pid]
         sim = float(emb[i] @ v)
-        same_name = key and key in (_norm_name(pid), _norm_name(concepts[pid]["title"]))
+        same_name = bool(key and key in (_norm_name(pid), _norm_name(node["title"])))
         if same_name or sim >= JUDGE_SIM_THRESHOLD:
-            out.append((concepts[pid], sim, chunks[i]["text"][:1500], bool(same_name)))
-    out.sort(key=lambda x: (not x[3], -x[1]))
-    return [(n, s, t) for n, s, t, _ in out[:MAX_JUDGE_CANDIDATES]]
+            primary.append((node, sim, chunks[i]["text"][:1500], same_name))
+        elif sim >= BRIDGE_SIM_THRESHOLD:
+            node_subjs = set(node.get("subjects", []))
+            if not subject or not node_subjs or subject not in node_subjs:
+                bridge_only.append((node, sim, chunks[i]["text"][:1500]))
+
+    primary.sort(key=lambda x: (not x[3], -x[1]))
+    bridge_only.sort(key=lambda x: -x[1])
+    out: list[tuple[dict, float, str, bool]] = [(n, s, t, True) for n, s, t, _ in primary[:MAX_JUDGE_CANDIDATES]]
+    picked_ids = {n["id"] for n, _, _, _ in out}
+    for n, s, t in bridge_only:
+        if n["id"] not in picked_ids:
+            out.append((n, s, t, False))
+            picked_ids.add(n["id"])
+            if len(out) >= MAX_JUDGE_CANDIDATES + MAX_BRIDGE_CANDIDATES:
+                break
+    return out
 
 
 async def judge_concept(client: Any, model_name: str, name: str, where: str, notes: str, page_id: str, page_text: str) -> dict:
@@ -1082,13 +1111,21 @@ async def ingest_pdf_concepts_async(
         existing = None
         judged: list[tuple[dict, dict]] = []  # (기존 노드, 판정) — same이 아닌 것만
         try:
-            # 이름이 같다고 바로 합치지 않는다: 후보마다 LLM이 같은 개념 / 동음이의어 / 관련 개념을 판정한다
-            for node, sim, text in await asyncio.to_thread(concept_candidates, c["name"], notes, model, emb, chunks, data):
-                j = await judge_concept(client, model_name, c["name"], where_new, notes, node["id"], text)
-                if j["verdict"] == "same":
-                    existing = node
-                    break
-                judged.append((node, {**j, "sim": sim}))
+            # 이름이 같다고 바로 합치지 않는다: 후보들을 병렬로 LLM 판정(같은 개념 / 동음이의어 / 타과목 원리 다리)한다
+            cands = await asyncio.to_thread(concept_candidates, c["name"], notes, model, emb, chunks, data, subject)
+            if cands:
+                judge_results = await asyncio.gather(
+                    *(judge_concept(client, model_name, c["name"], where_new, notes, node["id"], text) for node, _, text, _ in cands)
+                )
+                for (node, sim, _, can_merge), j in zip(cands, judge_results):
+                    verdict = j["verdict"]
+                    # 타과목 다리 전용 후보(0.52~0.62)는 과병합 방지를 위해 same을 허용하지 않는다
+                    if verdict == "same" and can_merge and existing is None:
+                        existing = node
+                        continue
+                    if verdict == "same" and not can_merge:
+                        j = {**j, "verdict": "related"}
+                    judged.append((node, {**j, "sim": sim}))
             related, inferred = await asyncio.to_thread(
                 find_related_concepts, f"{c['name']}\n{notes}", c["name"], model, emb, chunks, data
             )
@@ -1272,6 +1309,21 @@ def delete_wiki_page(
         if e["source"] != page_id and e["target"] != page_id
     ]
     new_words = [w for w in data.get("words", []) if w["id"] != page_id]
+    new_homonyms = []
+    for h in data.get("homonyms", []):
+        kept_senses = []
+        for s in h.get("senses", []):
+            kept_pages = [p for p in s.get("pages", []) if p != page_id]
+            if kept_pages:
+                kept_senses.append({**s, "pages": kept_pages})
+        if len(kept_senses) >= 2:
+            new_homonyms.append({**h, "senses": kept_senses})
+    new_bridges = []
+    for b in data.get("bridges", []):
+        fp = [p for p in b.get("fromPages", []) if p != page_id]
+        tp = [p for p in b.get("toPages", []) if p != page_id]
+        if fp and tp:
+            new_bridges.append({**b, "fromPages": fp, "toPages": tp})
 
     # 4. degree / subject.pages / subjectLinks 재계산
     deg = {n["id"]: 0 for n in new_nodes}
@@ -1319,6 +1371,8 @@ def delete_wiki_page(
         "edges": new_edges,
         "embEdges": new_emb_edges,
         "words": new_words,
+        "homonyms": new_homonyms,
+        "bridges": new_bridges,
         "subjects": new_subjects,
         "subjectLinks": subject_links,
     }, local_wiki_root)
